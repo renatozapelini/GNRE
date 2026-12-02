@@ -2850,6 +2850,13 @@ class AppGNRE:
                 tipo, dado = self.fila.get_nowait()
                 if tipo == "log":
                     self._log(dado)
+                    baixo = dado.lower()
+                    if "captcha" in baixo and "aguardando" in baixo:
+                        self.var_status.set(
+                            "Aguardando você resolver o captcha no navegador..."
+                        )
+                    elif "captcha concluído" in baixo:
+                        self.var_status.set("Captcha concluído. Continuando emissão...")
                 elif tipo == "recibo":
                     self.var_status.set(
                         f"Lote recebido — recibo {dado}. Consultando o processamento..."
@@ -3070,13 +3077,17 @@ class AppGNRE:
             self.var_status.set("O portal estadual não concluiu a emissão.")
             detalhe = list(resultado.mensagens) or ["Falha não detalhada no portal."]
             mensagem = "\n".join(detalhe)
+            complemento = (
+                "\n\nO navegador do robô está visível e aguarda a resolução "
+                "do captcha até o tempo limite."
+                if self._portal_visivel
+                else "\n\nO navegador do robô está oculto. Se o portal exigir captcha, "
+                "ative 'Portal: navegador visível' no menu e emita novamente — o "
+                "programa aguardará você concluir o captcha para continuar."
+            )
             messagebox.showerror(
                 "Emissão pelo portal estadual",
-                mensagem
-                + "\n\nO navegador do robô está "
-                + ("visível." if self._portal_visivel else "oculto.")
-                + " Se o portal exigir captcha, ative 'Portal: navegador visível' "
-                "no menu e emita novamente.",
+                mensagem + complemento,
             )
         else:
             self.var_status.set("Falha na emissão. Veja o andamento.")

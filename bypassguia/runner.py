@@ -123,6 +123,7 @@ class Runner:
                     ) from erro
                 raise
             try:
+                adapter.modo_visivel = visivel
                 paginas = contexto.pages
                 page = paginas[0] if paginas else contexto.new_page()
                 return adapter.emitir(page, guia)

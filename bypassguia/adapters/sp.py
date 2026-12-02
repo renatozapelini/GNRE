@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeout
 
 from ..models import Guia
@@ -75,21 +77,9 @@ class AdapterSP(BaseAdapter):
         self.log(f"SP: total calculado R$ {total} (juros {juros} / multa {multa})", "info")
 
         self.log("SP: gerando o PDF do DARE", "passo")
-        try:
-            with page.expect_download(timeout=60000) as evento:
-                self.clicar(page, "#btnGerar")
-            download = evento.value
-            caminho = download.path()
-            pdf = caminho.read_bytes() if caminho else b""
-            nome = download.suggested_filename or "Dare.pdf"
-        except PlaywrightTimeout:
-            pdf = b""
-            nome = ""
+        pdf, nome = self._gerar_e_baixar_dare(page)
 
         if not pdf:
-            corpo = (page.content() or "").lower()
-            if "requer validação adicional" in corpo or self.visivel(page, "#opcaoCaptcha2"):
-                raise CaptchaRequerido("SP: captcha exigido na geração do DARE.")
             self.diagnostico(page, "geracao")
             raise FalhaPortal("SP: o download do DARE não foi iniciado. " + self.erro_na_pagina(page))
 
@@ -159,6 +149,25 @@ class AdapterSP(BaseAdapter):
                     ) from erro
             finally:
                 page.remove_listener("response", anotar)
+
+            if self.visivel(page, "#opcaoCaptcha2"):
+                resolvido = self.aguardar_captcha(
+                    page,
+                    lambda: self.visivel(page, "#fsInformacaoDare"),
+                    "consulta",
+                    "a SEFAZ-SP pediu captcha na consulta do CNPJ. "
+                    "Resolva o captcha no navegador e clique em Consultar",
+                    abortar=lambda: self._erro_servidor(page),
+                )
+                if resolvido:
+                    return
+                if not self._erro_servidor(page):
+                    self.falhar_captcha(
+                        page,
+                        "consulta",
+                        "SP: a SEFAZ pediu o captcha de letras.",
+                        "SP: tempo esgotado aguardando a resolução do captcha na consulta.",
+                    )
 
             if self._erro_servidor(page):
                 self.diagnostico(page, "consulta_servidor")
@@ -233,6 +242,58 @@ class AdapterSP(BaseAdapter):
         atual = loc.input_value()
         if not _confere(atual, str(valor)):
             raise FalhaPortal(f"SP: o campo {seletor} não aceitou '{valor}' (ficou '{atual}').")
+
+    def _captcha_geracao(self, page: Page) -> bool:
+        if self.visivel(page, "#opcaoCaptcha2"):
+            return True
+        try:
+            corpo = (page.content() or "").lower()
+        except Exception:
+            corpo = ""
+        if "requer validação adicional" in corpo or "requer validacao adicional" in corpo:
+            return True
+        return self.tem_captcha(page)
+
+    def _gerar_e_baixar_dare(self, page: Page) -> tuple[bytes, str]:
+        downloads: list = []
+        page.on("download", downloads.append)
+        try:
+            self.clicar(page, "#btnGerar")
+            limite = time.monotonic() + 60.0
+            while time.monotonic() < limite:
+                if downloads:
+                    break
+                if self._captcha_geracao(page):
+                    resolvido = self.aguardar_captcha(
+                        page,
+                        lambda: bool(downloads),
+                        "geracao",
+                        "captcha exigido na geração do DARE. Resolva o captcha "
+                        "no navegador e conclua a geração",
+                    )
+                    if not resolvido:
+                        self.falhar_captcha(
+                            page,
+                            "geracao",
+                            "SP: captcha exigido na geração do DARE.",
+                            "SP: tempo esgotado aguardando a resolução do captcha na geração do DARE.",
+                        )
+                    break
+                if self.pagina_fechada(page):
+                    raise FalhaPortal("SP: navegador fechado durante a geração do DARE.")
+                page.wait_for_timeout(300)
+        finally:
+            try:
+                page.remove_listener("download", downloads.append)
+            except Exception:
+                pass
+
+        if not downloads:
+            return b"", ""
+        download = downloads[0]
+        caminho = download.path()
+        pdf = caminho.read_bytes() if caminho else b""
+        return pdf, (download.suggested_filename or "Dare.pdf")
 
 
 def _confere(atual: str, esperado: str) -> bool:

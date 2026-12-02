@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from datetime import date
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeout
@@ -219,29 +220,88 @@ class AdapterPR(BaseAdapter):
                 continue
         raise FalhaPortal("PR: botão Avançar indisponível " + self.erro_na_pagina(page))
 
-    def _esperar_etapa_2(self, page: Page) -> None:
+    def _campo_visivel(self, page: Page, rotulo: str, seletor: str) -> bool:
         try:
-            self._campo(page, "Data para Pagamento").locator(".multiselect__tags").wait_for(
-                state="visible", timeout=30000
+            return self._campo(page, rotulo).locator(seletor).first.is_visible(timeout=200)
+        except Exception:
+            return False
+
+    def _eh_texto_captcha(self, texto: str) -> bool:
+        plano = normalizar(texto)
+        return any(
+            termo in plano
+            for termo in (
+                "NAO FOI POSSIVEL CONTINUAR",
+                "SCORE (0",
+                "RECAPTCHA",
+                "CAPTCHA",
             )
-        except PlaywrightTimeout as erro:
-            self._captcha_ou_falha(page, "etapa 1")
-            raise FalhaPortal("PR: a etapa 1 não abriu. " + self.erro_na_pagina(page)) from erro
+        )
+
+    def _tem_captcha_pr(self, page: Page) -> bool:
+        if self.tem_captcha(page):
+            return True
+        try:
+            texto = page.inner_text("body")[:4000]
+        except Exception:
+            return False
+        return self._eh_texto_captcha(texto)
+
+    def _esperar_ou_captcha(
+        self,
+        page: Page,
+        pronto,
+        timeout_ms: int,
+        etapa: str,
+        msg_falha: str,
+        msg_captcha: str,
+    ) -> None:
+        limite = time.monotonic() + timeout_ms / 1000.0
+        while time.monotonic() < limite:
+            if pronto():
+                return
+            if self._tem_captcha_pr(page):
+                if self.aguardar_captcha(page, pronto, etapa, msg_captcha):
+                    return
+                self.falhar_captcha(
+                    page,
+                    etapa,
+                    "PR: o portal recusou a emissão automática (reCAPTCHA). "
+                    "Ative o navegador visível para concluir.",
+                    f"PR: tempo esgotado aguardando a resolução do captcha ({etapa}).",
+                )
+            if self.pagina_fechada(page):
+                raise FalhaPortal(f"PR: o navegador foi fechado ({etapa}).")
+            page.wait_for_timeout(400)
+        if pronto():
+            return
+        self._captcha_ou_falha(page, etapa)
+        raise FalhaPortal(msg_falha + self.erro_na_pagina(page))
+
+    def _esperar_etapa_2(self, page: Page) -> None:
+        self._esperar_ou_captcha(
+            page,
+            lambda: self._campo_visivel(page, "Data para Pagamento", ".multiselect__tags"),
+            30000,
+            "etapa 1",
+            "PR: a etapa 1 não abriu. ",
+            "o portal pediu reCAPTCHA na etapa 1. Resolva o captcha no navegador "
+            "e clique em Avançar se necessário",
+        )
 
     def _esperar_etapa_2_final(self, page: Page) -> None:
-        try:
-            self._campo(page, "Valor Principal (R$)").locator("input").wait_for(
-                state="visible", timeout=45000
-            )
-        except PlaywrightTimeout as erro:
-            self._captcha_ou_falha(page, "etapa 2")
-            raise FalhaPortal(
-                "PR: a etapa 2 não abriu. " + self.erro_na_pagina(page)
-            ) from erro
+        self._esperar_ou_captcha(
+            page,
+            lambda: self._campo_visivel(page, "Valor Principal (R$)", "input"),
+            45000,
+            "etapa 2",
+            "PR: a etapa 2 não abriu. ",
+            "o portal pediu reCAPTCHA na etapa 2. Resolva o captcha no navegador "
+            "e clique em Avançar se necessário",
+        )
 
     def _captcha_ou_falha(self, page: Page, etapa: str) -> None:
-        texto = normalizar(page.inner_text("body"))[:4000]
-        if "NAO FOI POSSIVEL CONTINUAR" in texto or "SCORE (0" in texto:
+        if self._tem_captcha_pr(page):
             self.diagnostico(page, f"captcha_{etapa}")
             raise CaptchaRequerido(
                 "PR: o portal recusou a emissão automática (reCAPTCHA). "
@@ -392,25 +452,83 @@ class AdapterPR(BaseAdapter):
 
     # ------------------------------------------------------------------- emissão
     def _emitir(self, page: Page) -> dict:
-        try:
-            with page.expect_response(
-                lambda resposta: "/v1/emissao-grpr/emitir" in resposta.url,
-                timeout=120000,
-            ) as evento:
-                self.clicar_texto(page, "Emitir Guia")
-            resposta = evento.value
-            dados = resposta.json() if resposta.ok else {}
-        except PlaywrightTimeout as erro:
-            self._captcha_ou_falha(page, "emissao")
-            self.diagnostico(page, "emissao")
-            raise FalhaPortal(
-                "PR: o portal não respondeu à emissão. " + self.erro_na_pagina(page)
-            ) from erro
+        respostas: list[dict] = []
 
-        if dados.get("temErro") or dados.get("erro"):
-            self.diagnostico(page, "emissao_erro")
-            raise FalhaPortal("PR: " + self._mensagem_erro(dados, page))
-        return dados
+        def ao_responder(resposta) -> None:
+            if "/v1/emissao-grpr/emitir" not in resposta.url:
+                return
+            try:
+                dados = resposta.json() if resposta.ok else {}
+            except Exception:
+                dados = {}
+            respostas.append(dados if isinstance(dados, dict) else {})
+
+        page.on("response", ao_responder)
+        try:
+            self.clicar_texto(page, "Emitir Guia")
+            limite = time.monotonic() + 120.0
+            tentativas_captcha = 0
+            while time.monotonic() < limite:
+                if respostas:
+                    dados = respostas.pop(0)
+                    if not (dados.get("temErro") or dados.get("erro")):
+                        return dados
+                    mensagem = self._mensagem_erro(dados, page)
+                    if not self._eh_texto_captcha(mensagem) and not self._tem_captcha_pr(page):
+                        self.diagnostico(page, "emissao_erro")
+                        raise FalhaPortal("PR: " + mensagem)
+                    tentativas_captcha += 1
+                    if tentativas_captcha <= 3 and self.aguardar_captcha(
+                        page,
+                        lambda: bool(respostas) or bool(self._link_da_guia(page, {})),
+                        "emissao",
+                        "o portal pediu reCAPTCHA na emissão. Resolva o captcha "
+                        "no navegador e clique em Emitir Guia se necessário",
+                    ):
+                        continue
+                    self.falhar_captcha(
+                        page,
+                        "emissao",
+                        "PR: o portal recusou a emissão automática (reCAPTCHA). "
+                        "Ative o navegador visível para concluir.",
+                        f"PR: tempo esgotado aguardando a resolução do captcha na emissão ({mensagem}).",
+                    )
+
+                if self._link_da_guia(page, {}):
+                    return {}
+
+                if self._tem_captcha_pr(page):
+                    tentativas_captcha += 1
+                    if tentativas_captcha <= 3 and self.aguardar_captcha(
+                        page,
+                        lambda: bool(respostas) or bool(self._link_da_guia(page, {})),
+                        "emissao",
+                        "o portal pediu reCAPTCHA na emissão. Resolva o captcha "
+                        "no navegador e clique em Emitir Guia se necessário",
+                    ):
+                        continue
+                    self.falhar_captcha(
+                        page,
+                        "emissao",
+                        "PR: o portal recusou a emissão automática (reCAPTCHA). "
+                        "Ative o navegador visível para concluir.",
+                        "PR: tempo esgotado aguardando a resolução do captcha na emissão.",
+                    )
+
+                if self.pagina_fechada(page):
+                    raise FalhaPortal("PR: o navegador foi fechado durante a emissão.")
+                page.wait_for_timeout(400)
+        finally:
+            try:
+                page.remove_listener("response", ao_responder)
+            except Exception:
+                pass
+
+        self._captcha_ou_falha(page, "emissao")
+        self.diagnostico(page, "emissao")
+        raise FalhaPortal(
+            "PR: o portal não respondeu à emissão. " + self.erro_na_pagina(page)
+        )
 
     def _mensagem_erro(self, dados: dict, page: Page) -> str:
         partes = []
