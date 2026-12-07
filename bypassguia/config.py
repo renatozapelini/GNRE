@@ -18,9 +18,8 @@ PADRAO: dict[str, Any] = {
     "ufs": {
         "SP": {
             "ativo": True,
-            "url": "https://www4.fazenda.sp.gov.br/DareICMS/DareAvulso",
-            "receita_transporte": "11101",
-            "observacao": "CT-e {chave}",
+            "url": "https://www4.fazenda.sp.gov.br/DareICMS/GnreLote",
+            "receita_gnre": "100030",
             "telefone_fallback": "4835121000",
         },
         "ES": {

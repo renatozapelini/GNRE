@@ -155,6 +155,7 @@ PERIGO = "#B3261E"
 CAMPOS_ARQUIVO = {
     "pfx_path": "TRANSREIS.pfx",
     "pasta_saida": "guias",
+    "pasta_temporarios": "tmp",
     "arquivo_regras": "regras_uf.json",
     "cache_config": "cache",
     "schemas_dir": "schemas_gnre",
@@ -465,7 +466,6 @@ class JanelaGuia(Janela):
         self.btn_parar.configure(state="disabled")
         self.btn_pdf.configure(state="normal")
         self.app.var_status.set(f"Guia pronta para pagamento: {destino.name}")
-        self.app._abrir_pdf(destino)
         if self.resultado.pdf_local and self.recibo:
             self.app._retomar_pdf(self.resultado, silencioso=True)
         self.bell()
@@ -606,6 +606,715 @@ class JanelaGuia(Janela):
                     "mais tarde para buscar a guia; nada foi reenviado.",
                 )
             )
+
+
+def _data_do_historico(valor: str) -> str:
+    try:
+        return datetime.fromisoformat(str(valor)).strftime("%d/%m/%y %H:%M")
+    except (TypeError, ValueError):
+        return str(valor or "")
+
+
+def _numero_do_historico(valor) -> float:
+    texto = str(valor or "").strip().replace("R$", "").strip()
+    if not texto:
+        return 0.0
+    if "," in texto:
+        texto = texto.replace(".", "").replace(",", ".")
+    try:
+        return float(texto)
+    except ValueError:
+        return 0.0
+
+
+def _formatar_moeda(numero: float) -> str:
+    texto = f"{float(numero or 0):,.2f}"
+    return f"R$ {texto}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def _valor_do_historico(valor: str) -> str:
+    texto = str(valor or "").strip()
+    if not texto:
+        return ""
+    limpo = texto.replace("R$", "").strip()
+    if "," in limpo:
+        limpo = limpo.replace(".", "").replace(",", ".")
+    try:
+        return _formatar_moeda(float(limpo))
+    except ValueError:
+        return texto
+
+
+def _pdf_na_pasta(pasta: Path, uf: str, cte: str) -> Path | None:
+    if not cte:
+        return None
+    padroes = []
+    if uf:
+        padroes.append(f"Guia - {uf} - CTE {cte}*.pdf")
+    padroes.append(f"Guia - * - CTE {cte}*.pdf")
+    for padrao in padroes:
+        achados = [item for item in pasta.glob(padrao) if item.is_file()]
+        if achados:
+            return max(achados, key=lambda item: item.stat().st_mtime)
+    return None
+
+
+def carregar_historico(
+    config: ConfigGNRE | None, pasta_guias: Path
+) -> list[dict]:
+    """Guias emitidas pelo WS e pelos portais, da mais recente para a mais antiga."""
+    pasta_guias = Path(pasta_guias)
+    linhas: list[dict] = []
+
+    def ler(caminho: Path | None):
+        if caminho is None:
+            return None
+        try:
+            return json.loads(Path(caminho).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def pdf_do_item(uf: str, cte: str, registrado: str) -> str:
+        if registrado and Path(registrado).is_file():
+            return registrado
+        achado = _pdf_na_pasta(pasta_guias, uf, cte)
+        return str(achado) if achado else ""
+
+    indice = ler(config.indice_guias) if config else None
+    if isinstance(indice, dict):
+        for item in indice.values():
+            if not isinstance(item, dict):
+                continue
+            chave = str(item.get("chave") or "")
+            uf = str(item.get("uf") or "")
+            cte = numero_do_documento(chave) if chave else ""
+            documento = (
+                f"Recibo {item.get('recibo')}"
+                if item.get("recibo")
+                else str(item.get("numero_controle") or "")
+            )
+            linhas.append(
+                {
+                    "data": str(item.get("emitida_em") or ""),
+                    "ambiente": {"1": "Produção", "2": "Homologação"}.get(
+                        str(item.get("ambiente") or ""), "GNRE"
+                    ),
+                    "uf": uf,
+                    "cte": cte,
+                    "valor": _valor_do_historico(item.get("valor")),
+                    "valor_num": _numero_do_historico(item.get("valor")),
+                    "documento": documento,
+                    "pdf": pdf_do_item(uf, cte, str(item.get("pdf") or "")),
+                }
+            )
+
+    portal = ler(DADOS_DIR / "portal" / "emitidas.json")
+    if isinstance(portal, list):
+        for item in portal:
+            if not isinstance(item, dict):
+                continue
+            uf = str(item.get("uf") or "")
+            cte = str(item.get("cte") or "")
+            identificador = str(item.get("identificador") or "")
+            if len(identificador) > 34:
+                identificador = identificador[:31] + "..."
+            linhas.append(
+                {
+                    "data": str(item.get("data_hora") or ""),
+                    "ambiente": "Portal",
+                    "uf": uf,
+                    "cte": cte,
+                    "valor": _valor_do_historico(item.get("valor")),
+                    "valor_num": _numero_do_historico(item.get("valor")),
+                    "documento": identificador,
+                    "pdf": pdf_do_item(uf, cte, str(item.get("pdf") or "")),
+                }
+            )
+
+    linhas.sort(key=lambda linha: linha["data"], reverse=True)
+    return linhas
+
+
+class JanelaHistorico(Janela):
+    """Lista das guias emitidas, sem precisar abrir a pasta dos PDFs."""
+
+    COLUNAS = (
+        ("data", "Data", 108, "w"),
+        ("ambiente", "Ambiente", 92, "center"),
+        ("uf", "UF", 44, "center"),
+        ("cte", "CT-e", 64, "center"),
+        ("valor", "Valor", 96, "e"),
+        ("documento", "Recibo / identificador", 220, "w"),
+        ("pdf", "PDF", 52, "center"),
+    )
+
+    def __init__(self, master: tk.Tk, app: "AppGNRE"):
+        super().__init__(master)
+        self.app = app
+        self._linhas: dict[str, dict] = {}
+        self._todas: list[dict] = []
+        self._filtradas: list[dict] = []
+        self.var_mes = tk.StringVar()
+        self.var_de = tk.StringVar()
+        self.var_ate = tk.StringVar()
+        self.title("Histórico de guias")
+        self.configure(bg=CARTAO)
+        self.minsize(940, 480)
+        self.transient(master)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self._montar()
+        self._posicionar(master)
+        self._carregar()
+
+    def _montar(self) -> None:
+        Quadro(self, bg=ACENTO, height=3).pack(fill="x", side="top")
+        moldura = ttk.Frame(self, padding=(14, 12))
+        moldura.pack(fill="both", expand=True)
+
+        topo = ttk.Frame(moldura)
+        topo.pack(fill="x")
+        ttk.Label(topo, text="Histórico de guias", style="Secao.TLabel").pack(
+            side="left"
+        )
+        self.lbl_resumo = ttk.Label(topo, text="", style="Legenda.TLabel")
+        self.lbl_resumo.pack(side="right")
+
+        filtros = ttk.Frame(moldura)
+        filtros.pack(fill="x", pady=(10, 0))
+        ttk.Label(filtros, text="Mês:", style="Legenda.TLabel").pack(side="left")
+        self.combo_mes = ttk.Combobox(
+            filtros,
+            textvariable=self.var_mes,
+            state="readonly",
+            width=9,
+            font=(self.app.fonte, 9),
+        )
+        self.combo_mes.pack(side="left", padx=(4, 14))
+        self.combo_mes.bind(
+            "<<ComboboxSelected>>", lambda _evento: self._escolher_mes()
+        )
+        ttk.Label(filtros, text="De:", style="Legenda.TLabel").pack(side="left")
+        entrada_de = ttk.Entry(
+            filtros, textvariable=self.var_de, width=11, style="Campo.TEntry"
+        )
+        entrada_de.pack(side="left", padx=(4, 10))
+        ttk.Label(filtros, text="Até:", style="Legenda.TLabel").pack(side="left")
+        entrada_ate = ttk.Entry(
+            filtros, textvariable=self.var_ate, width=11, style="Campo.TEntry"
+        )
+        entrada_ate.pack(side="left", padx=(4, 6))
+        ttk.Button(
+            filtros, text="Aplicar", style="Acao.TButton", command=self._aplicar_filtro
+        ).pack(side="left")
+        ttk.Label(filtros, text="dd/mm/aaaa", style="Legenda.TLabel").pack(
+            side="left", padx=(8, 0)
+        )
+        for entrada in (entrada_de, entrada_ate):
+            entrada.bind("<Return>", lambda _evento: self._aplicar_filtro())
+
+        conteudo = ttk.Frame(moldura)
+        conteudo.pack(fill="both", expand=True, pady=(8, 10))
+        lista = ttk.Frame(conteudo)
+        lista.pack(side="left", fill="both", expand=True)
+        self.lista = ttk.Treeview(
+            lista,
+            columns=[coluna[0] for coluna in self.COLUNAS],
+            show="headings",
+            style="Chaves.Treeview",
+            selectmode="browse",
+        )
+        for chave, titulo, largura, ancora in self.COLUNAS:
+            self.lista.heading(chave, text=titulo)
+            self.lista.column(chave, width=largura, anchor=ancora, stretch=False)
+        barra = ttk.Scrollbar(lista, orient="vertical", command=self.lista.yview)
+        self.lista.configure(yscrollcommand=barra.set)
+        self.lista.pack(side="left", fill="both", expand=True)
+        barra.pack(side="right", fill="y")
+
+        totais = ttk.Frame(conteudo)
+        totais.pack(side="right", fill="y", padx=(10, 0))
+        ttk.Label(totais, text="Totais por UF", style="Valor.TLabel").pack(
+            anchor="w"
+        )
+        self.lista_totais = ttk.Treeview(
+            totais,
+            columns=("uf", "guias", "valor"),
+            show="headings",
+            style="Chaves.Treeview",
+            height=9,
+            selectmode="none",
+        )
+        self.lista_totais.heading("uf", text="UF")
+        self.lista_totais.column("uf", width=44, anchor="center", stretch=False)
+        self.lista_totais.heading("guias", text="Guias")
+        self.lista_totais.column("guias", width=50, anchor="center", stretch=False)
+        self.lista_totais.heading("valor", text="Valor")
+        self.lista_totais.column("valor", width=118, anchor="e", stretch=False)
+        self.lista_totais.pack(pady=(4, 4))
+        self.lbl_total = ttk.Label(totais, text="", style="Valor.TLabel")
+        self.lbl_total.pack(anchor="w")
+
+        botoes = ttk.Frame(moldura)
+        botoes.pack(fill="x")
+        ttkb.Button(
+            botoes, text="Fechar", bootstyle="secondary", command=self.destroy
+        ).pack(side="right")
+        ttk.Button(
+            botoes, text="Abrir PDF", style="Acao.TButton", command=self._abrir
+        ).pack(side="right", padx=(0, 8))
+        ttkb.Button(
+            botoes,
+            text="Abrir pasta",
+            bootstyle="secondary",
+            command=self.app._abrir_pasta_guias,
+        ).pack(side="left")
+        ttkb.Button(
+            botoes,
+            text="Exportar",
+            bootstyle="secondary",
+            command=self._exportar,
+        ).pack(side="left", padx=(8, 0))
+        ttkb.Button(
+            botoes,
+            text="Atualizar",
+            bootstyle="secondary",
+            command=self._carregar,
+        ).pack(side="left", padx=(8, 0))
+
+        self.lista.bind("<Double-1>", lambda _evento: self._abrir())
+        self.lista.bind("<Return>", lambda _evento: self._abrir())
+        self.bind("<Escape>", lambda _evento: self.destroy())
+
+    def _posicionar(self, master: tk.Tk) -> None:
+        self.update_idletasks()
+        largura = max(1000, self.winfo_reqwidth())
+        altura = max(500, self.winfo_reqheight())
+        x = master.winfo_rootx() + max(0, (master.winfo_width() - largura) // 2)
+        y = master.winfo_rooty() + max(0, (master.winfo_height() - altura) // 4)
+        self.geometry(f"{largura}x{altura}+{x}+{y}")
+
+    @staticmethod
+    def _mes_de(iso: str) -> str:
+        try:
+            return datetime.fromisoformat(str(iso or "")).strftime("%m/%Y")
+        except ValueError:
+            return ""
+
+    @staticmethod
+    def _no_periodo(iso: str, de: str, ate: str) -> bool:
+        try:
+            dia = datetime.fromisoformat(str(iso or "")).date().isoformat()
+        except ValueError:
+            return False
+        if de and dia < de:
+            return False
+        if ate and dia > ate:
+            return False
+        return True
+
+    @staticmethod
+    def _data_entrada(texto: str) -> str:
+        texto = (texto or "").strip()
+        if not texto:
+            return ""
+        for formato in ("%d/%m/%Y", "%d/%m/%y"):
+            try:
+                return datetime.strptime(texto, formato).date().isoformat()
+            except ValueError:
+                continue
+        raise ValueError(texto)
+
+    def _carregar(self) -> None:
+        self._todas = carregar_historico(self.app.config, self.app._pasta_guias())
+        meses = sorted(
+            {self._mes_de(linha["data"]) for linha in self._todas} - {""},
+            reverse=True,
+        )
+        atual = datetime.now().strftime("%m/%Y")
+        selecionado = self.var_mes.get()
+        if selecionado not in meses:
+            selecionado = atual if atual in meses else (meses[0] if meses else "")
+        self.combo_mes.configure(values=meses)
+        self.var_mes.set(selecionado)
+        self._aplicar_filtro()
+
+    def _escolher_mes(self) -> None:
+        self.var_de.set("")
+        self.var_ate.set("")
+        self._aplicar_filtro()
+
+    def _aplicar_filtro(self) -> None:
+        try:
+            de = self._data_entrada(self.var_de.get())
+            ate = self._data_entrada(self.var_ate.get())
+        except ValueError:
+            messagebox.showwarning(
+                "Data inválida",
+                "Use o formato dd/mm/aaaa, por exemplo 01/12/2026.",
+                parent=self,
+            )
+            return
+        if de and ate and de > ate:
+            messagebox.showwarning(
+                "Período",
+                "A data inicial é maior que a data final.",
+                parent=self,
+            )
+            return
+        if de or ate:
+            linhas = [
+                linha
+                for linha in self._todas
+                if self._no_periodo(linha["data"], de, ate)
+            ]
+            rotulo = f"{de or 'início'} a {ate or 'hoje'}"
+        else:
+            mes = self.var_mes.get()
+            linhas = [
+                linha
+                for linha in self._todas
+                if self._mes_de(linha["data"]) == mes
+            ]
+            rotulo = mes or "todas"
+        self._filtradas = linhas
+        self._preencher(linhas)
+        total = sum(linha["valor_num"] for linha in linhas)
+        self.lbl_resumo.configure(
+            text=f"{len(linhas)} guia(s) · {rotulo}"
+        )
+        self.lbl_total.configure(text=f"Total: {_formatar_moeda(total)}")
+
+    def _preencher(self, linhas: list[dict]) -> None:
+        for iid in self.lista.get_children():
+            self.lista.delete(iid)
+        self._linhas = {}
+        for posicao, linha in enumerate(linhas, start=1):
+            iid = f"linha{posicao}"
+            self._linhas[iid] = linha
+            self.lista.insert(
+                "",
+                "end",
+                iid=iid,
+                values=(
+                    _data_do_historico(linha["data"]),
+                    linha["ambiente"],
+                    linha["uf"],
+                    linha["cte"],
+                    linha["valor"],
+                    linha["documento"],
+                    "Sim" if linha["pdf"] else "—",
+                ),
+            )
+        self._totais(linhas)
+
+    def _totais(self, linhas: list[dict]) -> None:
+        for iid in self.lista_totais.get_children():
+            self.lista_totais.delete(iid)
+        por_uf: dict[str, list[float]] = {}
+        for linha in linhas:
+            registro = por_uf.setdefault(linha["uf"] or "—", [0, 0.0])
+            registro[0] += 1
+            registro[1] += linha["valor_num"]
+        for uf in sorted(por_uf):
+            quantidade, valor = por_uf[uf]
+            self.lista_totais.insert(
+                "", "end", values=(uf, int(quantidade), _formatar_moeda(valor))
+            )
+
+    @staticmethod
+    def _por_estado(linhas: list[dict]) -> dict[str, list[dict]]:
+        grupos: dict[str, list[dict]] = {}
+        for linha in linhas:
+            grupos.setdefault(linha["uf"] or "—", []).append(linha)
+        for guias in grupos.values():
+            guias.sort(key=lambda linha: linha["data"])
+        return dict(sorted(grupos.items()))
+
+    def _exportar(self) -> None:
+        linhas = self._filtradas
+        if not linhas:
+            messagebox.showinfo(
+                "Relatório", "Não há guias no filtro atual.", parent=self
+            )
+            return
+        if self.var_de.get().strip() or self.var_ate.get().strip():
+            rotulo = f"{self.var_de.get().strip() or 'inicio'} a {self.var_ate.get().strip() or 'hoje'}"
+        else:
+            rotulo = self.var_mes.get() or "todas"
+        nome = f"Relatorio guias {rotulo.replace('/', '-')}"
+        destino = filedialog.asksaveasfilename(
+            parent=self,
+            title="Salvar relatório de guias",
+            initialdir=str(self.app._pasta_guias()),
+            initialfile=f"{nome}.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Planilha Excel", "*.xlsx"), ("Relatório PDF", "*.pdf")],
+        )
+        if not destino:
+            return
+        try:
+            if destino.lower().endswith(".pdf"):
+                self._exportar_pdf(Path(destino), rotulo, linhas)
+            else:
+                self._exportar_excel(Path(destino), rotulo, linhas)
+        except (OSError, ImportError, ValueError) as erro:
+            messagebox.showerror(
+                "Relatório", f"Não foi possível salvar o relatório: {erro}", parent=self
+            )
+            return
+        self.app._log(f"Relatório do histórico salvo: {destino}")
+        messagebox.showinfo(
+            "Relatório", f"Relatório salvo em:\n{destino}", parent=self
+        )
+
+    def _exportar_excel(self, destino: Path, rotulo: str, linhas: list[dict]) -> None:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+        borda = Border(*(4 * [Side(style="thin", color="D9D9D9")]))
+        cabecalho = PatternFill("solid", fgColor="009999")
+        cabecalho_fonte = Font(bold=True, color="FFFFFF")
+        subtotal_fonte = Font(bold=True)
+        moeda = 'R$ #,##0.00'
+        grupos = self._por_estado(linhas)
+
+        pasta = Workbook()
+        resumo = pasta.active
+        resumo.title = "Resumo por UF"
+        resumo["A1"] = f"Relatório de guias · {rotulo}"
+        resumo["A1"].font = Font(bold=True, size=13)
+        resumo.append([])
+        resumo.append(["UF", "Guias", "Valor"])
+        for celula in resumo[3]:
+            celula.fill = cabecalho
+            celula.font = cabecalho_fonte
+            celula.alignment = Alignment(horizontal="center")
+            celula.border = borda
+        for uf, guias in grupos.items():
+            resumo.append(
+                [uf, len(guias), round(sum(l["valor_num"] for l in guias), 2)]
+            )
+            for celula in resumo[resumo.max_row]:
+                celula.border = borda
+            resumo.cell(resumo.max_row, 3).number_format = moeda
+        resumo.append(
+            ["Total geral", len(linhas), round(sum(l["valor_num"] for l in linhas), 2)]
+        )
+        for celula in resumo[resumo.max_row]:
+            celula.font = subtotal_fonte
+            celula.border = borda
+        resumo.cell(resumo.max_row, 3).number_format = moeda
+        resumo.column_dimensions["A"].width = 16
+        resumo.column_dimensions["B"].width = 10
+        resumo.column_dimensions["C"].width = 18
+
+        guias_folha = pasta.create_sheet("Guias")
+        guias_folha.append(
+            ["Data", "Ambiente", "UF", "CT-e", "Recibo / identificador", "Valor"]
+        )
+        for celula in guias_folha[1]:
+            celula.fill = cabecalho
+            celula.font = cabecalho_fonte
+            celula.alignment = Alignment(horizontal="center")
+            celula.border = borda
+        guias_folha.freeze_panes = "A2"
+        for uf, guias in grupos.items():
+            for linha in guias:
+                guias_folha.append(
+                    [
+                        _data_do_historico(linha["data"]),
+                        linha["ambiente"],
+                        linha["uf"],
+                        linha["cte"],
+                        linha["documento"],
+                        round(linha["valor_num"], 2),
+                    ]
+                )
+                for celula in guias_folha[guias_folha.max_row]:
+                    celula.border = borda
+                guias_folha.cell(guias_folha.max_row, 6).number_format = moeda
+            guias_folha.append(
+                [
+                    f"Subtotal {uf} ({len(guias)} guia(s))",
+                    "",
+                    "",
+                    "",
+                    "",
+                    round(sum(l["valor_num"] for l in guias), 2),
+                ]
+            )
+            for celula in guias_folha[guias_folha.max_row]:
+                celula.font = subtotal_fonte
+                celula.border = borda
+            guias_folha.cell(guias_folha.max_row, 6).number_format = moeda
+        guias_folha.append(
+            [
+                f"Total geral ({len(linhas)} guia(s))",
+                "",
+                "",
+                "",
+                "",
+                round(sum(l["valor_num"] for l in linhas), 2),
+            ]
+        )
+        for celula in guias_folha[guias_folha.max_row]:
+            celula.font = subtotal_fonte
+            celula.border = borda
+        guias_folha.cell(guias_folha.max_row, 6).number_format = moeda
+        for letra, largura in {"A": 18, "B": 12, "C": 6, "D": 10, "E": 48, "F": 14}.items():
+            guias_folha.column_dimensions[letra].width = largura
+
+        pasta.save(destino)
+
+    def _exportar_pdf(self, destino: Path, rotulo: str, linhas: list[dict]) -> None:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import mm
+        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+        estilos = getSampleStyleSheet()
+        titulo = ParagraphStyle(
+            "TituloRelatorio",
+            parent=estilos["Heading2"],
+            fontName="Helvetica-Bold",
+            fontSize=14,
+            spaceAfter=2,
+        )
+        legenda = ParagraphStyle(
+            "LegendaRelatorio",
+            parent=estilos["Normal"],
+            fontSize=9,
+            textColor=colors.HexColor("#555555"),
+        )
+        estado = ParagraphStyle(
+            "EstadoRelatorio",
+            parent=estilos["Heading3"],
+            fontName="Helvetica-Bold",
+            fontSize=10.5,
+            spaceBefore=10,
+            spaceAfter=3,
+        )
+        grupos = self._por_estado(linhas)
+        total_geral = sum(l["valor_num"] for l in linhas)
+
+        documento = SimpleDocTemplate(
+            str(destino),
+            pagesize=A4,
+            leftMargin=15 * mm,
+            rightMargin=15 * mm,
+            topMargin=14 * mm,
+            bottomMargin=14 * mm,
+            title=f"Relatório de guias {rotulo}",
+        )
+        base = TableStyle(
+            [
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D9D9D9")),
+                ("FONTSIZE", (0, 0), (-1, -1), 8),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ]
+        )
+        estilo_cabecalho = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#009999")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ]
+        elementos = [
+            Paragraph("Relatório de guias", titulo),
+            Paragraph(
+                f"Período: {rotulo} · {len(linhas)} guia(s) · "
+                f"Total geral {_formatar_moeda(total_geral)}",
+                legenda,
+            ),
+            Spacer(1, 8),
+            Paragraph("Resumo por estado", estado),
+        ]
+        resumo = [["UF", "Guias", "Valor"]]
+        for uf, guias in grupos.items():
+            resumo.append([uf, str(len(guias)), _formatar_moeda(sum(l["valor_num"] for l in guias))])
+        resumo.append(["Total geral", str(len(linhas)), _formatar_moeda(total_geral)])
+        tabela_resumo = Table(resumo, colWidths=[70, 60, 110], hAlign="LEFT")
+        tabela_resumo.setStyle(
+            TableStyle(
+                base.getCommands()
+                + estilo_cabecalho
+                + [
+                    ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
+                    ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+                    ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F0F7F7")),
+                ]
+            )
+        )
+        elementos.append(tabela_resumo)
+
+        for uf, guias in grupos.items():
+            total_uf = sum(l["valor_num"] for l in guias)
+            elementos.append(
+                Paragraph(
+                    f"{uf} — {len(guias)} guia(s) · {_formatar_moeda(total_uf)}",
+                    estado,
+                )
+            )
+            dados = [["Data", "Ambiente", "CT-e", "Recibo / identificador", "Valor"]]
+            for linha in guias:
+                documento_recibo = linha["documento"]
+                if len(documento_recibo) > 46:
+                    documento_recibo = documento_recibo[:45] + "…"
+                dados.append(
+                    [
+                        _data_do_historico(linha["data"]),
+                        linha["ambiente"],
+                        linha["cte"],
+                        documento_recibo,
+                        _formatar_moeda(linha["valor_num"]),
+                    ]
+                )
+            dados.append(["Subtotal", "", "", "", _formatar_moeda(total_uf)])
+            tabela = Table(
+                dados, colWidths=[72, 62, 42, 232, 72], hAlign="LEFT", repeatRows=1
+            )
+            tabela.setStyle(
+                TableStyle(
+                    base.getCommands()
+                    + estilo_cabecalho
+                    + [
+                        ("ALIGN", (4, 0), (-1, -1), "RIGHT"),
+                        ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+                        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F0F7F7")),
+                    ]
+                )
+            )
+            elementos.append(tabela)
+
+        elementos.append(Spacer(1, 10))
+        elementos.append(
+            Paragraph(
+                f"<b>Total geral: {_formatar_moeda(total_geral)}</b> · {len(linhas)} guia(s)",
+                estilos["Normal"],
+            )
+        )
+        documento.build(elementos)
+
+    def _selecionada(self) -> dict | None:
+        selecao = self.lista.selection()
+        return self._linhas.get(selecao[0]) if selecao else None
+
+    def _abrir(self) -> None:
+        linha = self._selecionada()
+        if linha is None:
+            messagebox.showinfo(
+                "Histórico", "Selecione uma guia na lista.", parent=self
+            )
+            return
+        if linha["pdf"] and Path(linha["pdf"]).is_file():
+            self.app._abrir_pdf(Path(linha["pdf"]))
+            return
+        messagebox.showwarning(
+            "PDF não encontrado",
+            "O PDF desta guia não está mais na pasta das guias.\n"
+            "Use 'Abrir pasta' para conferir se o arquivo foi movido.",
+            parent=self,
+        )
 
 
 class AppGNRE:
@@ -1323,6 +2032,7 @@ class AppGNRE:
             conteudo, "Certificado digital", self._atualizar_certificado
         )
         self._item_lateral(conteudo, "Conta do portal Edocs", self._configurar_edocs)
+        self._item_lateral(conteudo, "Histórico de guias", self._abrir_historico)
         self._item_lateral(conteudo, "Abrir pasta dos PDFs", self._abrir_pasta_guias)
         self._item_lateral(
             conteudo, "Definir pasta dos PDFs", self._definir_pasta_guias
@@ -1493,6 +2203,21 @@ class AppGNRE:
             "Portal do CT-e aberto: cole a chave, resolva o captcha e baixe o "
             "XML com o certificado. Depois selecione o XML na aba XML."
         )
+
+    def _abrir_historico(self) -> None:
+        try:
+            janela = getattr(self, "_janela_historico", None)
+            if janela is not None and janela.winfo_exists():
+                janela._carregar()
+                janela.deiconify()
+                janela.lift()
+                janela.focus_force()
+                return
+            self._janela_historico = JanelaHistorico(self.root, self)
+        except Exception as erro:
+            messagebox.showerror(
+                "Histórico", f"Não foi possível abrir o histórico: {erro}"
+            )
 
     def _abrir_pasta_guias(self) -> None:
         try:
@@ -3077,6 +3802,9 @@ class AppGNRE:
             item["destino"] = str(destino) if destino else (item.get("pdf_origem") or "")
             if destino:
                 self._log(f"Guia {item['numero']}: PDF salvo em {destino}.")
+                if resultado is not None:
+                    self._registrar_pdf_no_indice(resultado, destino)
+                    self._limpar_temporarios(resultado)
             else:
                 item["mensagem"] = erro
                 self._log(
@@ -3156,6 +3884,8 @@ class AppGNRE:
             )
             if aplicado:
                 item["destino"] = str(aplicado)
+                self._registrar_pdf_no_indice(resultado, Path(aplicado))
+                self._limpar_temporarios(resultado)
                 self.fila.put(
                     (
                         "log",
@@ -3376,7 +4106,6 @@ class AppGNRE:
                 self._log("AVISO: o PDF da guia não foi encontrado para entrega.")
             else:
                 self.var_status.set(f"Guia pronta para pagamento: {destino.name}")
-                self._abrir_pdf(destino)
                 if resultado.pdf_local and resultado.numero_recibo:
                     self._retomar_pdf(resultado, silencioso=True)
         elif guias:
@@ -3832,6 +4561,8 @@ class AppGNRE:
                 )
                 if aplicado:
                     resultado.pdf_path = aplicado
+                    self._registrar_pdf_no_indice(resultado, aplicado)
+                    self._limpar_temporarios(resultado)
                 self._log(mensagem)
                 if aplicado:
                     self.var_status.set(
@@ -3846,7 +4577,6 @@ class AppGNRE:
         if destino is None:
             return
         self.var_status.set(f"Guia pronta para pagamento: {destino.name}")
-        self._abrir_pdf(destino)
 
     def _pasta_guias(self) -> Path:
         if self.config is None:
@@ -3878,7 +4608,9 @@ class AppGNRE:
         self.pdf_path = destino
         self._log(f"ERRO: {motivo} PDF retido como NÃO PAGUE em {destino}.")
 
-    def _entregar_pdf(self, resultado: ResultadoEmissao) -> Path | None:
+    def _entregar_pdf(
+        self, resultado: ResultadoEmissao, abrir: bool = True
+    ) -> Path | None:
         origem = Path(resultado.pdf_path) if resultado.pdf_path else None
         if origem is None or not origem.exists():
             self._log("AVISO: o PDF da guia não foi encontrado para entrega.")
@@ -3913,8 +4645,81 @@ class AppGNRE:
                     destino = origem
         resultado.pdf_path = destino
         self.pdf_path = destino
+        self._registrar_pdf_no_indice(resultado, destino)
+        self._limpar_temporarios(resultado)
         self._log(f"Guia pronta para pagamento: {destino}")
+        if abrir:
+            self._abrir_pdf(destino)
         return destino
+
+    def _registrar_pdf_no_indice(
+        self, resultado: ResultadoEmissao, destino: Path
+    ) -> None:
+        """Guarda o caminho do PDF final no índice para o histórico do app."""
+        if (
+            self.config is None
+            or self.config.indice_guias is None
+            or resultado.ambiente not in ("1", "2")
+            or resultado.dados is None
+        ):
+            return
+        chave = resultado.dados.chave or ""
+        if not chave:
+            return
+        caminho = self.config.indice_guias
+        try:
+            bruto = json.loads(caminho.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(bruto, dict):
+            return
+        item = bruto.get(f"{resultado.ambiente}:{chave}")
+        if not isinstance(item, dict):
+            return
+        cte = resultado.dados.numero or ""
+        if item.get("pdf") == str(destino) and item.get("cte") == cte:
+            return
+        item["pdf"] = str(destino)
+        item["cte"] = cte
+        try:
+            temporario = caminho.with_name(caminho.name + ".tmp")
+            temporario.write_text(
+                json.dumps(bruto, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(temporario, caminho)
+        except OSError as erro:
+            self._log(f"AVISO: não registrei o PDF no histórico ({erro}).")
+
+    def _limpar_temporarios(self, resultado: ResultadoEmissao) -> None:
+        """Apaga lote/retornos do CT-e entregue; o PDF final fica na pasta das guias."""
+        if self.config is None:
+            return
+        pasta = Path(self.config.pasta_temporarios)
+        if not pasta.is_dir():
+            return
+        prefixos = []
+        chave = resultado.dados.chave if resultado.dados else ""
+        if chave:
+            prefixos.append(f"GNRE_{chave}_")
+        recibo = resultado.numero_recibo or ""
+        if recibo:
+            prefixos.append(f"GNRE_recibo_{recibo}_")
+        if not prefixos:
+            return
+        removidos = 0
+        for arquivo in pasta.glob("GNRE_*"):
+            if not any(arquivo.name.startswith(prefixo) for prefixo in prefixos):
+                continue
+            if arquivo.suffix.lower() not in {".xml", ".txt", ".pdf"}:
+                continue
+            try:
+                arquivo.unlink()
+                removidos += 1
+            except OSError:
+                continue
+        if removidos:
+            self._log(f"Temporários removidos ({removidos} arquivo(s)).")
 
     def _abrir_pdf(self, caminho: Path) -> None:
         try:
@@ -3932,7 +4737,7 @@ class AppGNRE:
             uf = uf or (resultado.dados.uf_favorecida or "")
         if (not uf or not numero) and resultado.numero_recibo and self.config:
             uf_lote, numero_lote = detalhes_do_recibo(
-                self.config.pasta_saida, resultado.numero_recibo
+                self.config.pasta_temporarios, resultado.numero_recibo
             )
             uf = uf or uf_lote
             numero = numero or numero_lote

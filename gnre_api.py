@@ -127,6 +127,7 @@ class ConfigGNRE:
     senha: str
     ambiente: str = "2"
     pasta_saida: Path = Path("guias")
+    pasta_temporarios: Path = Path("tmp")
     pasta_guias: Path | None = None
     arquivo_regras: Path = Path("regras_uf.json")
     timeout: int = 180
@@ -227,6 +228,7 @@ def carregar_config(
         senha=str(senha),
         ambiente=str(bruto.get("ambiente", "2")),
         pasta_saida=resolver(bruto.get("pasta_saida"), "guias"),
+        pasta_temporarios=resolver(bruto.get("pasta_temporarios"), "tmp"),
         pasta_guias=pasta_guias,
         arquivo_regras=resolver(bruto.get("arquivo_regras"), "regras_uf.json"),
         timeout=int(bruto.get("timeout", 60)),
@@ -1251,7 +1253,7 @@ def _conferir_pdf_local(
     if not validacao_pdf.ativo(resultado.ambiente):
         return
     local = gerar_pdf_guia(
-        config.pasta_saida / f"{base}_guia_local.pdf",
+        config.pasta_temporarios / f"{base}_guia_local.pdf",
         resultado.guias,
         recibo=resultado.numero_recibo or "",
         municipio_nome=municipio_nome,
@@ -1264,7 +1266,7 @@ def _conferir_pdf_local(
         recibo=resultado.numero_recibo or "",
         local=local,
         oficial=resultado.pdf_path,
-        relatorio=config.pasta_saida / f"{base}_validacao.txt",
+        relatorio=config.pasta_temporarios / f"{base}_validacao.txt",
         log=registrar,
     )
     if info is not None:
@@ -1522,14 +1524,14 @@ def registrar_divergencias(
 
 
 def _resultado_salvo(
-    pasta_saida: Path, recibo: str, ambiente: str
+    pasta_temporarios: Path, recibo: str, ambiente: str
 ) -> tuple[dict, Path] | None:
     """Retorno oficial já gravado em disco para um recibo (consultas anteriores)."""
     recibo = somente_digitos(recibo)
     if not recibo:
         return None
     encontrados: list[tuple[float, dict, Path]] = []
-    for arquivo in pasta_saida.glob("*.xml"):
+    for arquivo in pasta_temporarios.glob("*.xml"):
         try:
             bruto = arquivo.read_bytes()
             root = ET.fromstring(bruto)
@@ -1648,11 +1650,11 @@ def numero_do_documento(valor: str) -> str:
     return valor.strip()
 
 
-def detalhes_do_recibo(pasta_saida: Path, recibo: str) -> tuple[str, str]:
+def detalhes_do_recibo(pasta_temporarios: Path, recibo: str) -> tuple[str, str]:
     """(UF favorecida, número do CT-e) do lote local que gerou o recibo."""
     if not recibo:
         return "", ""
-    for recepcao in pasta_saida.glob("*_recepcao.xml"):
+    for recepcao in pasta_temporarios.glob("*_recepcao.xml"):
         try:
             texto = recepcao.read_text(encoding="utf-8", errors="ignore")
         except OSError:
@@ -1661,7 +1663,7 @@ def detalhes_do_recibo(pasta_saida: Path, recibo: str) -> tuple[str, str]:
         if not achado or achado.group(1) != recibo:
             continue
         base = recepcao.name[: -len("_recepcao.xml")]
-        lote = pasta_saida / f"{base}_lote.xml"
+        lote = pasta_temporarios / f"{base}_lote.xml"
         if not lote.exists():
             continue
         try:
@@ -1681,7 +1683,7 @@ def detalhes_do_recibo(pasta_saida: Path, recibo: str) -> tuple[str, str]:
 
 
 def localizar_recibo_do_lote(
-    pasta_saida: Path, chave: str, ambiente: str, lote_xml: str
+    pasta_temporarios: Path, chave: str, ambiente: str, lote_xml: str
 ) -> str | None:
     """Recibo de um lote já enviado para este CT-e no mesmo ambiente.
 
@@ -1691,7 +1693,7 @@ def localizar_recibo_do_lote(
     """
     alvo = _sem_declaracao(lote_xml).strip()
     bases: list[str] = []
-    for arquivo in pasta_saida.glob(f"GNRE_{chave}_*_lote.xml"):
+    for arquivo in pasta_temporarios.glob(f"GNRE_{chave}_*_lote.xml"):
         try:
             texto = arquivo.read_text(encoding="utf-8", errors="ignore")
         except OSError:
@@ -1702,11 +1704,11 @@ def localizar_recibo_do_lote(
     if not bases:
         bases = [
             arquivo.name[: -len("_lote.xml")]
-            for arquivo in pasta_saida.glob(f"GNRE_{chave}_*_lote.xml")
+            for arquivo in pasta_temporarios.glob(f"GNRE_{chave}_*_lote.xml")
         ]
 
     for base in sorted(set(bases), reverse=True):
-        recepcao = pasta_saida / f"{base}_recepcao.xml"
+        recepcao = pasta_temporarios / f"{base}_recepcao.xml"
         if not recepcao.exists():
             continue
         try:
@@ -2019,14 +2021,14 @@ def emitir_guia(
                 )
 
             base = f"GNRE_{dados.chave}_{datetime.now():%Y%m%d_%H%M%S}"
-            resultado.lote_path = _salvar(config.pasta_saida / f"{base}_lote.xml", lote_xml)
+            resultado.lote_path = _salvar(config.pasta_temporarios / f"{base}_lote.xml", lote_xml)
             registrar(f"Lote XML gravado em {resultado.lote_path}.")
 
             def salvar_bruto(sufixo: str) -> None:
                 if not cliente.ultima_resposta:
                     return
                 caminho = _salvar(
-                    config.pasta_saida / f"{base}_{sufixo}.xml", cliente.ultima_resposta
+                    config.pasta_temporarios / f"{base}_{sufixo}.xml", cliente.ultima_resposta
                 )
                 registrar(f"Resposta bruta do portal gravada em {caminho}.")
 
@@ -2037,7 +2039,7 @@ def emitir_guia(
 
             limite_consulta = 45 if ambiente == "1" else 35
             recibo_anterior = localizar_recibo_do_lote(
-                config.pasta_saida, dados.chave, ambiente, lote_xml
+                config.pasta_temporarios, dados.chave, ambiente, lote_xml
             ) or _recibo_do_indice(config, dados.chave, ambiente)
             if recibo_anterior:
                 registrar(
@@ -2081,7 +2083,9 @@ def emitir_guia(
                 except ErroGNRE as erro:
                     registrar(f"Recibo anterior não respondeu ({erro}).")
                     resultado.numero_recibo = recibo_anterior
-                    salvo = _resultado_salvo(config.pasta_saida, recibo_anterior, ambiente)
+                    salvo = _resultado_salvo(
+                        config.pasta_temporarios, recibo_anterior, ambiente
+                    )
                     if salvo:
                         dados_salvos, arquivo_salvo = salvo
                         resultado.situacao = dados_salvos["situacao"]
@@ -2100,7 +2104,7 @@ def emitir_guia(
                             registrar_divergencias(resultado, divergencias, registrar)
                             return resultado
                         local = gerar_pdf_guia(
-                            config.pasta_saida / f"{base}_guia.pdf",
+                            config.pasta_temporarios / f"{base}_guia.pdf",
                             guias_pagaveis(resultado.guias),
                             recibo=recibo_anterior,
                             municipio_nome=_municipio_emitente(dados),
@@ -2195,7 +2199,7 @@ def emitir_guia(
                             guias_ok[0],
                         )
                         resultado.retorno_path = _salvar(
-                            config.pasta_saida / f"{base}_resultado.xml", anterior["xml"]
+                            config.pasta_temporarios / f"{base}_resultado.xml", anterior["xml"]
                         )
                         registrar(
                             f"Guia já emitida (recibo {recibo_anterior}); imprimindo "
@@ -2215,7 +2219,7 @@ def emitir_guia(
                             registrar_divergencias(resultado, divergencias, registrar)
                             return resultado
                         local = gerar_pdf_guia(
-                            config.pasta_saida / f"{base}_guia.pdf",
+                            config.pasta_temporarios / f"{base}_guia.pdf",
                             guias_pagaveis(resultado.guias),
                             recibo=recibo_anterior,
                             municipio_nome=_municipio_emitente(dados),
@@ -2339,7 +2343,7 @@ def emitir_guia(
             if ao_receber is not None:
                 ao_receber(resultado.numero_recibo)
             resultado.retorno_path = _salvar(
-                config.pasta_saida / f"{base}_recepcao.xml", recepcao["xml"]
+                config.pasta_temporarios / f"{base}_recepcao.xml", recepcao["xml"]
             )
             registrar(
                 f"Lote recebido. Recibo {resultado.numero_recibo} "
@@ -2415,7 +2419,7 @@ def emitir_guia(
                             if ao_receber is not None:
                                 ao_receber(resultado.numero_recibo)
                             resultado.retorno_path = _salvar(
-                                config.pasta_saida / f"{base}_recepcao.xml",
+                                config.pasta_temporarios / f"{base}_recepcao.xml",
                                 recepcao["xml"],
                             )
                             registrar(
@@ -2526,14 +2530,14 @@ def emitir_guia(
             if divergencias:
                 etapa("consulta", t0)
                 resultado.retorno_path = _salvar(
-                    config.pasta_saida / f"{base}_resultado.xml", consulta["xml"]
+                    config.pasta_temporarios / f"{base}_resultado.xml", consulta["xml"]
                 )
                 registrar_divergencias(resultado, divergencias, registrar)
                 return resultado
 
             if gerar_pdf:
                 local = gerar_pdf_guia(
-                    config.pasta_saida / f"{base}_guia.pdf",
+                    config.pasta_temporarios / f"{base}_guia.pdf",
                     guias_validas,
                     recibo=resultado.numero_recibo or "",
                     municipio_nome=_municipio_emitente(dados),
@@ -2549,7 +2553,7 @@ def emitir_guia(
             etapa("consulta", t0)
 
             resultado.retorno_path = _salvar(
-                config.pasta_saida / f"{base}_resultado.xml", consulta["xml"]
+                config.pasta_temporarios / f"{base}_resultado.xml", consulta["xml"]
             )
             registrar(
                 f"Processamento concluído ({resultado.situacao['codigo']}: "
@@ -2661,7 +2665,7 @@ def baixar_pdf_recibo(
             resultado.situacao = consulta["situacao"]
             resultado.guias = consulta["guias"]
             resultado.retorno_path = _salvar(
-                config.pasta_saida / f"{base}_resultado.xml", consulta["xml"]
+                config.pasta_temporarios / f"{base}_resultado.xml", consulta["xml"]
             )
             if resultado.situacao["codigo"] in CODIGOS_PENDENTES:
                 resultado.avisos.append(
@@ -2696,14 +2700,14 @@ def baixar_pdf_recibo(
                 resultado.situacao = consulta_pdf["situacao"]
                 resultado.guias = consulta_pdf["guias"]
                 resultado.retorno_path = _salvar(
-                    config.pasta_saida / f"{base}_resultado.xml", consulta_pdf["xml"]
+                    config.pasta_temporarios / f"{base}_resultado.xml", consulta_pdf["xml"]
                 )
                 pdf = consulta_pdf["pdf"]
                 break
 
             if pdf:
                 resultado.pdf_path = _salvar(
-                    config.pasta_saida / f"{base}_guia.pdf", pdf
+                    config.pasta_temporarios / f"{base}_guia.pdf", pdf
                 )
                 registrar(f"PDF da guia gravado em {resultado.pdf_path}.")
                 if conferir:
@@ -2719,7 +2723,7 @@ def baixar_pdf_recibo(
                     resultado.avisos.append(f"Última falha: {ultima_falha}")
                 local = (
                     gerar_pdf_guia(
-                        config.pasta_saida / f"{base}_guia.pdf",
+                        config.pasta_temporarios / f"{base}_guia.pdf",
                         guias_pagaveis(resultado.guias),
                         recibo=recibo,
                         municipio_nome=municipio_nome,
@@ -2739,7 +2743,7 @@ def baixar_pdf_recibo(
             resultado.mensagens.append("Consulta do recibo concluída.")
             return resultado
     except (ErroGNRE, FileNotFoundError, ValueError) as erro:
-        salvo = _resultado_salvo(config.pasta_saida, recibo, ambiente)
+        salvo = _resultado_salvo(config.pasta_temporarios, recibo, ambiente)
         if salvo:
             dados_salvos, arquivo_salvo = salvo
             resultado.situacao = dados_salvos["situacao"]
@@ -2750,7 +2754,7 @@ def baixar_pdf_recibo(
                 return resultado
             local = (
                 gerar_pdf_guia(
-                    config.pasta_saida / f"{base}_guia.pdf",
+                    config.pasta_temporarios / f"{base}_guia.pdf",
                     guias_pagaveis(resultado.guias),
                     recibo=recibo,
                     municipio_nome=municipio_nome,

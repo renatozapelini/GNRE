@@ -13,7 +13,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
-VERSAO = "3.3.5"
+VERSAO = "3.3.9"
 ATALHO = "Emissor de Guias"
 ATALHOS_ANTIGOS = ("Emissor GNRE",)
 PASTA_PROGRAMA = "GNRE"
@@ -33,6 +33,7 @@ CONFIG_MODELO = {
     "pfx_path": "TRANSREIS.pfx",
     "ambiente": "2",
     "pasta_saida": "guias",
+    "pasta_temporarios": "tmp",
     "arquivo_regras": "regras_uf.json",
     "cache_config": "cache",
     "cache_horas": 168,
@@ -57,7 +58,8 @@ TRANSREIS.pfx      certificado digital A1 (quando copiado pelo instalador)
 regras_uf.json     regras das UFs usadas quando o portal não responde
 schemas_gnre\\      esquemas XSD do lote GNRE 2.00
 cache\\             últimas configurações de UF obtidas do portal
-guias\\             lotes, recibos, resultados e PDFs emitidos
+guias\\             PDFs das guias emitidas (só a guia final)
+tmp\\               lotes e retornos temporários (apagados após a emissão)
 guias_emitidas.json  índice de guias já emitidas (proteção contra duplicidade)
 portal\\            robô dos portais estaduais (perfil, logs e cópias do robô)
 emissor.log        registro de execução
