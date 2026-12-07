@@ -181,13 +181,16 @@ def registros_locais(
             for item in bruto.values():
                 if not isinstance(item, dict):
                     continue
+                ambiente = str(item.get("ambiente") or "1")
+                if ambiente != "1":
+                    # Guias de homologação não entram em nenhum relatório.
+                    continue
                 uf = str(item.get("uf") or "").strip()
                 data = _data(item.get("emitida_em"))
                 valor = _numero(item.get("valor"))
                 if not uf or not data or valor <= 0:
                     continue
                 chave = str(item.get("chave") or "")
-                ambiente = str(item.get("ambiente") or "1")
                 cte = _cte_da_chave(chave)
                 if item.get("valor_mercadoria"):
                     mercadoria = _numero(item.get("valor_mercadoria"))

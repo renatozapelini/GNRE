@@ -156,6 +156,20 @@ function renomear_abas_mes_(livro) {
   }
 }
 
+function limpar_homologacao_(livro) {
+  // Guias de homologação não pertencem a nenhum relatório: apaga se alguma
+  // tiver entrado (coluna F = ambiente '2').
+  for (const aba of livro.getSheets()) {
+    if (!/^\d{2}-\d{4}$/.test(aba.getName())) { continue; }
+    const ultima = aba.getLastRow();
+    if (ultima <= 1) { continue; }
+    const valores = aba.getRange(2, 6, ultima - 1, 1).getValues();
+    for (let i = valores.length - 1; i >= 0; i--) {
+      if (String(valores[i][0]) === '2') { aba.deleteRow(i + 2); }
+    }
+  }
+}
+
 function doPost(evento) {
   const trava = LockService.getScriptLock();
   try {
@@ -177,6 +191,8 @@ function doPost(evento) {
     let ignorados = 0;
     const porAno = {};
     for (const item of itens) {
+      const ambiente = String(item.ambiente || '');
+      if (ambiente && ambiente !== '1') { ignorados++; continue; }
       const data = String(item.data || '').slice(0, 10);
       const ano = data.slice(0, 4);
       if (!ano) { ignorados++; continue; }
@@ -186,6 +202,7 @@ function doPost(evento) {
       const livro = Number(ano) === ano_atual_()
         ? planilha_().livro
         : planilha_do_ano_(props, ano);
+      limpar_homologacao_(livro);
       const porMes = {};
       for (const item of porAno[ano]) {
         const mes = nome_mes_(item.data);
@@ -257,6 +274,7 @@ function doGet(evento) {
   try {
     if (parametros.acao === 'ping') {
       const { livro } = planilha_();
+      limpar_homologacao_(livro);
       return resposta_({ ok: true, planilha: livro.getUrl() });
     }
     if (parametros.acao !== 'relatorio') {

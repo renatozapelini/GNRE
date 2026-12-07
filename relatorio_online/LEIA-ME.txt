@@ -58,4 +58,5 @@ Editar > Versão: Nova versão" para valer a mudança.
 RELATÓRIO MENSAL
 Escolha o mês e clique em "Baixar relatório mensal". O app busca as guias de
 todas as máquinas na planilha e salva em Excel ou PDF, com resumo por UF e
-total. A caixa "Incluir homologação" fica desmarcada por padrão (só produção).
+total. Somente guias de PRODUÇÃO entram na planilha e em qualquer relatório
+(histórico, Excel, PDF e mensal online); homologação nunca aparece.

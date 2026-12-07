@@ -1304,6 +1304,8 @@ def carregar_historico(
         for item in indice.values():
             if not isinstance(item, dict):
                 continue
+            if str(item.get("ambiente") or "1") != "1":
+                continue
             chave = str(item.get("chave") or "")
             uf = str(item.get("uf") or "")
             cte = numero_do_documento(chave) if chave else ""
@@ -1749,7 +1751,6 @@ class JanelaRelatorioOnline(Janela):
         self.var_computador = tk.StringVar(value=self.dados["computador"])
         self.var_ativo = tk.BooleanVar(value=bool(self.dados["ativo"]))
         self.var_mes = tk.StringVar(value=self._meses()[-1])
-        self.var_homolog = tk.BooleanVar(value=False)
         self._montar()
         self._posicionar(master)
         self._atualizar_status()
@@ -1859,9 +1860,6 @@ class JanelaRelatorioOnline(Janela):
             width=9,
             font=(self.app.fonte, 9),
         ).pack(side="left", padx=(4, 12))
-        ttk.Checkbutton(
-            baixar, text="Incluir homologação", variable=self.var_homolog
-        ).pack(side="left")
         self.btn_baixar = ttk.Button(
             baixar,
             text="Baixar relatório mensal",
@@ -2138,7 +2136,7 @@ class JanelaRelatorioOnline(Janela):
         fim = seguinte - timedelta(days=1)
         de = inicio.strftime("%Y-%m-%d")
         ate = fim.strftime("%Y-%m-%d")
-        ambiente = "" if self.var_homolog.get() else "1"
+        ambiente = "1"
         self.btn_baixar.configure(state="disabled")
         self._dizer(f"Buscando as guias de {rotulo} na planilha...")
 
@@ -2159,11 +2157,7 @@ class JanelaRelatorioOnline(Janela):
                 linhas.append(
                     {
                         "data": f"{registro['data']}T00:00:00",
-                        "ambiente": (
-                            "Homologação"
-                            if registro["ambiente"] == "2"
-                            else "Produção"
-                        ),
+                        "ambiente": "Produção",
                         "uf": registro["uf"],
                         "cte": registro["cte"],
                         "valor": _formatar_moeda(registro["valor"]),
