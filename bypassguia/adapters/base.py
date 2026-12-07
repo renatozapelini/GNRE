@@ -48,47 +48,11 @@ class BaseAdapter:
     def __init__(self, config: dict, log: Callable[[str, str], None] | None = None):
         self.config = config
         self.log = log or (lambda mensagem, nivel="info": None)
+        self.modo_visivel: bool = bool(config.get("modo_visivel", False))
 
     # ------------------------------------------------------------------ helpers
     def _cfg(self, chave: str, padrao=None):
         return self.config.get("ufs", {}).get(self.uf, {}).get(chave, padrao)
-
-    def aguardar_captcha(
-        self,
-        page: Page,
-        descricao: str,
-        pronto: Callable[[], bool],
-        limite_s: float = 600.0,
-    ) -> None:
-        """Espera o usuário resolver o captcha no navegador e seguir.
-
-        Com o navegador oculto não há como digitar o captcha: abre o navegador
-        (CaptchaRequerido) e repete a emissão. Visível, aguarda até o portal
-        liberar a próxima etapa.
-        """
-        if not self.config.get("modo_visivel", False):
-            raise CaptchaRequerido(f"{descricao}: o portal pediu captcha.")
-        self.log(
-            f"{descricao}: resolva o captcha no navegador; "
-            f"aguardando até {int(limite_s / 60)} minutos...",
-            "aviso",
-        )
-        limite = time.monotonic() + limite_s
-        while time.monotonic() < limite:
-            page.wait_for_timeout(1000)
-            try:
-                if pronto():
-                    self.log(
-                        f"{descricao}: captcha concluído; continuando emissão.",
-                        "aviso",
-                    )
-                    return
-            except Exception:
-                continue
-        raise FalhaPortal(
-            f"{descricao}: o captcha não foi resolvido em "
-            f"{int(limite_s / 60)} minutos."
-        )
 
     def esperar(self, page: Page, seletor: str, estado: str = "visible", timeout: int | None = None):
         timeout = timeout or self._cfg("timeout_ms", self.config.get("timeout_ms", 45000))
@@ -213,6 +177,145 @@ class BaseAdapter:
         except Exception:
             pass
         page.wait_for_timeout(ms)
+
+    def pagina_fechada(self, page: Page) -> bool:
+        try:
+            return page.is_closed()
+        except Exception:
+            return True
+
+    def tem_captcha(self, page: Page) -> bool:
+        """Detecta desafio de captcha visível na página (sem confundir com selo passivo)."""
+        if self.pagina_fechada(page):
+            return False
+        if self.visivel(page, "#opcaoCaptcha2"):
+            return True
+        try:
+            widget = page.evaluate(
+                """() => {
+                    const visivel = (el) => {
+                        let cur = el;
+                        while (cur && cur.nodeType === 1) {
+                            const st = getComputedStyle(cur);
+                            if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {
+                                return false;
+                            }
+                            cur = cur.parentElement;
+                        }
+                        const r = el.getBoundingClientRect();
+                        return r.width > 40 && r.height > 40 && r.bottom > 0 && r.right > 0;
+                    };
+                    const iframes = document.querySelectorAll(
+                        'iframe[src*="recaptcha"][src*="bframe"], ' +
+                        'iframe[src*="hcaptcha.com"][src*="challenge"], ' +
+                        'iframe[title*="desafio recaptcha" i], ' +
+                        'iframe[title*="recaptcha challenge" i]'
+                    );
+                    for (const f of iframes) {
+                        const r = f.getBoundingClientRect();
+                        if (r.width > 100 && r.height > 100 && visivel(f)) return true;
+                    }
+                    const caixas = document.querySelectorAll('.g-recaptcha, .h-captcha');
+                    for (const c of caixas) {
+                        if (!c.closest('.grecaptcha-badge') && visivel(c)) return true;
+                    }
+                    return false;
+                }"""
+            )
+            if widget:
+                return True
+        except Exception:
+            pass
+        try:
+            corpo = normalizar(page.inner_text("body"))[:5000]
+        except Exception:
+            return False
+        return any(
+            termo in corpo
+            for termo in (
+                "NAO FOI POSSIVEL CONTINUAR",
+                "SCORE (0",
+                "REQUER VALIDACAO ADICIONAL",
+                "DIGITE OS CARACTERES",
+                "CODIGO DE VERIFICACAO",
+                "NAO SOU UM ROBO",
+            )
+        )
+
+    def aguardar_captcha(
+        self,
+        page: Page,
+        concluido: Callable[[], bool],
+        etapa: str,
+        mensagem_usuario: str,
+        abortar: Callable[[], bool] | None = None,
+    ) -> bool:
+        """No navegador visível, pausa até o usuário resolver o captcha e avançar.
+
+        Retorna True se ``concluido()`` passar antes do tempo limite; False se
+        estiver em modo oculto, se ``abortar()`` disparar ou se o tempo esgotar.
+        """
+        if not self.modo_visivel:
+            return False
+
+        timeout_ms = int(self.config.get("captcha_timeout_ms", 300000))
+        segundos = max(1, timeout_ms // 1000)
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        self.log(
+            f"{self.uf}: {mensagem_usuario} (aguardando até {segundos}s).",
+            "aviso",
+        )
+
+        limite = time.monotonic() + timeout_ms / 1000.0
+        while time.monotonic() < limite:
+            if self.pagina_fechada(page):
+                raise FalhaPortal(
+                    f"{self.uf}: o navegador foi fechado antes de concluir o captcha ({etapa})."
+                )
+            try:
+                if concluido():
+                    self.log(
+                        f"{self.uf}: captcha concluído; continuando emissão.",
+                        "passo",
+                    )
+                    return True
+            except Exception as erro:
+                if self.pagina_fechada(page) or "closed" in str(erro).lower():
+                    raise FalhaPortal(
+                        f"{self.uf}: o navegador foi fechado antes de concluir o captcha ({etapa})."
+                    ) from erro
+            if abortar is not None:
+                try:
+                    if abortar():
+                        return False
+                except Exception:
+                    pass
+            try:
+                page.wait_for_timeout(400)
+            except Exception as erro:
+                if self.pagina_fechada(page) or "closed" in str(erro).lower():
+                    raise FalhaPortal(
+                        f"{self.uf}: o navegador foi fechado antes de concluir o captcha ({etapa})."
+                    ) from erro
+        return False
+
+    def falhar_captcha(
+        self,
+        page: Page,
+        etapa: str,
+        msg_oculto: str,
+        msg_tempo: str | None = None,
+    ) -> None:
+        self.diagnostico(page, f"captcha_{etapa}")
+        if self.modo_visivel:
+            raise CaptchaRequerido(
+                msg_tempo
+                or f"{self.uf}: tempo esgotado aguardando a resolução do captcha ({etapa})."
+            )
+        raise CaptchaRequerido(msg_oculto)
 
     # ------------------------------------------------------------------- contrato
     def emitir(self, page: Page, guia: Guia) -> Resultado:

@@ -88,11 +88,17 @@ def emitir(
         return resultado
     resultado.pdf_path = None
     if entrega.estado == "captcha":
-        resultado.mensagens = [
-            "O portal pediu captcha e a emissão parou. Resolva o captcha no "
-            "navegador do portal e clique em 'Emitir guia' de novo.",
-            entrega.mensagem,
-        ]
+        if config.get("modo_visivel"):
+            resultado.mensagens = [
+                "O tempo para resolver o captcha no navegador terminou.",
+                entrega.mensagem,
+            ]
+        else:
+            resultado.mensagens = [
+                "O portal pediu captcha. Ative 'Portal: navegador visível' no menu "
+                "e emita novamente; o navegador aguardará você concluir o captcha.",
+                entrega.mensagem,
+            ]
     else:
         resultado.mensagens = [entrega.mensagem or "Falha ao emitir pelo portal."]
     return resultado

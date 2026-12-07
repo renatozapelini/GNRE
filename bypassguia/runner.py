@@ -123,6 +123,7 @@ class Runner:
                     ) from erro
                 raise
             try:
+                adapter.modo_visivel = visivel
                 paginas = contexto.pages
                 page = paginas[0] if paginas else contexto.new_page()
                 # Na retentativa visível o adapter precisa saber que o

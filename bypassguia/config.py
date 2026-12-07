@@ -14,6 +14,7 @@ PADRAO: dict[str, Any] = {
     "tentar_visivel_em_captcha": True,
     "timeout_ms": 45000,
     "espera_portal_ms": 20000,
+    "captcha_timeout_ms": 300000,
     "ufs": {
         "SP": {
             "ativo": True,
