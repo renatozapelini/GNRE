@@ -1734,7 +1734,7 @@ class JanelaHistorico(Janela):
 
 
 SENHA_ADMIN_ONLINE = (
-    "70843999db5af66731c57bfd8e7ac2c440eceaf2e348e1f3862be5fd594268b4"
+    "df0d6ff73b93d2fafeb576c0b49fdf4ecf29d833d4446b571b60985615b1a728"
 )
 SAL_SENHA_ONLINE = "gnre-relatorio-online-2026"
 
