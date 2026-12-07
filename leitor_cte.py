@@ -52,6 +52,8 @@ class DadosCTe:
     grupo_icms: str
     valor_icms: Decimal
     base_icms: Decimal | None
+    valor_mercadoria: Decimal | None
+    valor_cte: Decimal | None
     uf_favorecida: str | None
     motivo_favorecida: str
     participantes: list[Participante]
@@ -333,6 +335,8 @@ def ler_cte_xml(caminho_arquivo: str | Path) -> DadosCTe:
         grupo_icms=grupo_icms,
         valor_icms=valor_icms,
         base_icms=base_icms,
+        valor_mercadoria=_decimal(_texto(inf, "vCarga")),
+        valor_cte=_decimal(_texto(inf, "vTPrest")),
         uf_favorecida=uf_favorecida,
         motivo_favorecida=motivo,
         participantes=participantes,

@@ -188,6 +188,8 @@ class Runner:
             "identificador": entrega.identificador,
             "cte": guia.numero_cte or guia.chave_cte,
             "valor": guia.valor_br,
+            "valor_mercadoria": str(guia.valor_mercadoria or ""),
+            "valor_cte": str(guia.valor_cte or ""),
             "detalhes": entrega.detalhes,
             "avisos": entrega.avisos,
         }

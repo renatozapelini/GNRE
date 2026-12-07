@@ -9,6 +9,7 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 datas = [
     ("assets", "assets"),
+    ("relatorio_online", "relatorio_online"),
     ("schemas_gnre", "schemas_gnre"),
     ("regras_uf.json", "."),
     ("config/municipios.json", "config"),

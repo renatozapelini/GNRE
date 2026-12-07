@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 import webbrowser
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -37,15 +37,21 @@ from gnre_api import (
     ResultadoEmissao,
     baixar_pdf_recibo,
     carregar_config,
+    certificados_guardados,
     conferir_guias,
     detalhes_do_recibo,
+    disponibilidade_uf,
     emitir_guia,
     guias_pagaveis,
     numero_do_documento,
+    reenviar_lote,
     resolver_contribuinte,
     salvar_certificado_config,
+    senha_guardada,
+    usar_certificado,
 )
 from leitor_cte import DadosCTe, ler_cte_xml, validar_chave
+import relatorio_online
 from versao import NOME, VERSAO
 
 try:
@@ -296,42 +302,46 @@ def _tema_erp(estilo: "ttkb.Style") -> None:
     estilo.theme_use("erp")
 
 
-class JanelaGuia(Janela):
-    """Janela flutuante que acompanha uma guia até o portal concluir."""
+class Acompanhamento:
+    """Segue um recibo no portal até a guia sair; a interface é o PainelGuias."""
 
-    _total = 0
-    _por_recibo: dict[str, "JanelaGuia"] = {}
+    _por_recibo: dict[str, "Acompanhamento"] = {}
 
-    def __init__(self, master: tk.Tk, app: "AppGNRE", resultado: ResultadoEmissao):
-        super().__init__(master)
+    def __init__(self, app: "AppGNRE", resultado: ResultadoEmissao):
         self.app = app
         self.resultado = resultado
         self.recibo = resultado.numero_recibo or ""
         self.ambiente = resultado.ambiente
         self.ativo = True
         self.pronta = False
+        self.falhou = False
         self.destino: Path | None = None
         self.inicio = time.monotonic()
         self.fila: queue.Queue = queue.Queue()
         self.rotulo = self._rotulo_cte()
-        self.title(f"Guia GNRE — {self.rotulo}")
-        self.resizable(False, False)
-        self.configure(bg=CARTAO)
-        self.transient(master)
-        self.protocol("WM_DELETE_WINDOW", self._fechar)
-        self._montar()
-        self._posicionar(master)
-        self.after(300, self._processar)
-        self.after(1000, self._relogio)
-        if self.recibo:
-            JanelaGuia._por_recibo[self.recibo] = self
+        self.status = "Lote recebido. Consultando o portal..."
+        self._aviso_404 = False
+        self._codigo_portal = "404"
+        self._lote_xml = resultado.lote_xml or ""
+        self._proximo_reenvio = time.monotonic()
+        self._espera_reenvio = 600
+        self._reenvios_404 = 0
+        self.uf = (
+            resultado.dados.uf_favorecida if resultado.dados is not None else ""
+        ) or ""
+        self._uf_indisponivel = False
+        self._proxima_checagem_uf = 0.0
+        Acompanhamento._por_recibo[self.recibo] = self
         threading.Thread(target=self._trabalhar, daemon=True).start()
 
-    def destroy(self) -> None:
+    def encerrar(self) -> None:
         self.ativo = False
-        if JanelaGuia._por_recibo.get(self.recibo) is self:
-            JanelaGuia._por_recibo.pop(self.recibo, None)
-        super().destroy()
+        if Acompanhamento._por_recibo.get(self.recibo) is self:
+            Acompanhamento._por_recibo.pop(self.recibo, None)
+
+    def tempo(self) -> str:
+        decorrido = int(time.monotonic() - self.inicio)
+        return f"{decorrido // 60:02d}:{decorrido % 60:02d}"
 
     def _rotulo_cte(self) -> str:
         if self.resultado.dados is not None:
@@ -342,160 +352,58 @@ class JanelaGuia(Janela):
             return f"recibo {self.recibo}"
         return "GNRE"
 
-    def _montar(self) -> None:
-        Quadro(self, bg=ACENTO, height=3).pack(fill="x", side="top")
-        moldura = ttk.Frame(self, padding=14)
-        moldura.pack(fill="both", expand=True)
-
-        ttk.Label(
-            moldura,
-            text=f"Guia GNRE — {self.rotulo}",
-            style="Secao.TLabel",
-            font=(self.app.fonte, 11, "bold"),
-        ).pack(anchor="w")
-        ttk.Label(
-            moldura,
-            text=(
-                f"Recibo {self.recibo} · "
-                f"{'produção' if self.ambiente == '1' else 'homologação'}"
-            ),
-            style="Legenda.TLabel",
-        ).pack(anchor="w", pady=(2, 8))
-
-        self.lbl_status = ttk.Label(
-            moldura,
-            text="Lote recebido. Consultando o portal...",
-            style="Valor.TLabel",
-            wraplength=380,
-            justify="left",
-        )
-        self.lbl_status.pack(anchor="w")
-
-        self.lbl_tempo = ttk.Label(
-            moldura, text="Consultando há 00:00", style="Legenda.TLabel"
-        )
-        self.lbl_tempo.pack(anchor="w", pady=(6, 10))
-
-        botoes = ttk.Frame(moldura)
-        botoes.pack(fill="x")
-        self.btn_pdf = ttk.Button(
-            botoes,
-            text="Abrir PDF",
-            style="Acao.TButton",
-            state="disabled",
-            command=self._abrir,
-        )
-        self.btn_pdf.pack(side="right")
-        self.btn_fechar = ttkb.Button(
-            botoes, text="Fechar", bootstyle="secondary", command=self._fechar
-        )
-        self.btn_fechar.pack(side="right", padx=(0, 8))
-        self.btn_parar = ttkb.Button(
-            botoes,
-            text="Parar",
-            bootstyle="secondary-outline",
-            command=self._parar,
-        )
-        self.btn_parar.pack(side="left")
-
-    def _posicionar(self, master: tk.Tk) -> None:
-        JanelaGuia._total += 1
-        deslocamento = ((JanelaGuia._total - 1) % 8) * 28
-        self.update_idletasks()
-        x = master.winfo_rootx() + master.winfo_width() - self.winfo_reqwidth() - 24
-        y = master.winfo_rooty() + 60 + deslocamento
-        self.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-
-    def _relogio(self) -> None:
-        if not self.winfo_exists():
-            return
-        if self.pronta:
-            return
-        decorrido = int(time.monotonic() - self.inicio)
-        self.lbl_tempo.configure(
-            text=f"Consultando há {decorrido // 60:02d}:{decorrido % 60:02d}"
-        )
-        if self.ativo:
-            self.after(1000, self._relogio)
-
-    def _processar(self) -> None:
-        if not self.winfo_exists():
-            return
+    def _uf_travada(self, config) -> bool:
+        """True quando a UF está indisponível no GNRE (melhor só monitorar)."""
+        if not self.uf:
+            return False
+        if time.monotonic() < self._proxima_checagem_uf:
+            return self._uf_indisponivel
+        self._proxima_checagem_uf = time.monotonic() + 120
         try:
-            while True:
-                tipo, dado = self.fila.get_nowait()
-                if tipo == "aviso":
-                    self.lbl_status.configure(text=dado)
-                    self.app._log(dado)
-                elif tipo == "situacao":
-                    codigo, descricao = dado
-                    texto = f"Portal: {codigo or 'processando'}"
-                    if descricao:
-                        texto += f" — {descricao}"
-                    self.lbl_status.configure(text=texto)
-                elif tipo == "pdf":
-                    self._entregar()
-                elif tipo == "erro":
-                    self.lbl_status.configure(text=dado, foreground=PERIGO)
-                    self.lbl_tempo.configure(text="Monitoramento encerrado.")
-                    self.btn_parar.configure(state="disabled")
-                    self.app._log(f"ERRO: {dado}")
-                    self.bell()
-        except queue.Empty:
-            pass
-        self.after(300, self._processar)
-
-    def _entregar(self) -> None:
-        self.pronta = True
-        self.ativo = False
-        destino = self.app._entregar_pdf(self.resultado)
-        if destino is None:
-            self.lbl_status.configure(
-                text="Guia baixada, mas não consegui salvar o PDF na pasta das guias.",
-                foreground=PERIGO,
+            estado = disponibilidade_uf(
+                self.uf, config=config, ambiente=self.ambiente
             )
-            self.lbl_tempo.configure(text="Guia indisponível para entrega.")
-            self.app._log(
-                "ERRO: a guia foi baixada, mas não consegui salvar o PDF na pasta "
-                "das guias."
+        except Exception as erro:
+            self.fila.put(
+                ("aviso", f"Checagem da UF {self.uf} no portal falhou ({erro}).")
             )
-            return
-        self.destino = destino
-        self.lbl_status.configure(text=f"Guia pronta: {destino.name}")
-        self.lbl_tempo.configure(text="Guia entregue e aberta.")
-        self.btn_parar.configure(state="disabled")
-        self.btn_pdf.configure(state="normal")
-        self.app.var_status.set(f"Guia pronta para pagamento: {destino.name}")
-        if self.resultado.pdf_local and self.recibo:
-            self.app._retomar_pdf(self.resultado, silencioso=True)
-        self.bell()
-
-    def _abrir(self) -> None:
-        if self.destino is not None:
-            self.app._abrir_pdf(self.destino)
-
-    def _parar(self) -> None:
-        if self.pronta:
-            return
-        self.ativo = False
-        self.btn_parar.configure(state="disabled")
-        self.lbl_tempo.configure(text="Monitoramento interrompido.")
-        self.lbl_status.configure(
-            text="A guia continua no portal. Emita o mesmo CT-e de novo para "
-            "buscar o PDF quando o portal concluir.",
-            foreground=PERIGO,
-        )
-
-    def _fechar(self) -> None:
-        if not self.pronta and self.ativo and not messagebox.askyesno(
-            "Fechar guia",
-            "Fechar esta janela e parar de acompanhar?\n"
-            "A guia continua no portal e pode ser buscada emitindo o mesmo CT-e de novo.",
-            parent=self,
-        ):
-            return
-        self.ativo = False
-        self.destroy()
+            return self._uf_indisponivel
+        if estado is None:
+            if self._uf_indisponivel:
+                self._uf_indisponivel = False
+                self.fila.put(
+                    (
+                        "aviso",
+                        f"UF {self.uf}: o portal não informou mais indisponibilidade; "
+                        "retomando o reenvio do lote e a consulta.",
+                    )
+                )
+            return False
+        comunicacao, requisicao = estado
+        travada = comunicacao in {"I", "M"} or requisicao == "I"
+        if travada:
+            if not self._uf_indisponivel:
+                self.fila.put(
+                    (
+                        "aviso",
+                        f"UF {self.uf} indisponível no GNRE (comunicação "
+                        f"{comunicacao or '?'}, requisição {requisicao or '?'}). "
+                        "O app aguarda a UF voltar, sem reenviar o lote.",
+                    )
+                )
+            self._uf_indisponivel = True
+        else:
+            if self._uf_indisponivel:
+                self.fila.put(
+                    (
+                        "aviso",
+                        f"A UF {self.uf} voltou a responder no GNRE; retomando o "
+                        "reenvio do lote e a consulta.",
+                    )
+                )
+                self._proximo_reenvio = time.monotonic()
+            self._uf_indisponivel = False
+        return travada
 
     def _trabalhar(self) -> None:
         resumo = self.resultado.resumo_lote or {}
@@ -507,6 +415,8 @@ class JanelaGuia(Janela):
             "chave_esperada": self.resultado.dados.chave if self.resultado.dados else None,
         }
         esperado = {chave: valor for chave, valor in esperado.items() if valor}
+        if not self.uf:
+            self.uf = str(esperado.get("uf_esperada") or "")
         municipio = (
             self.resultado.dados.emitente.municipio_nome
             if self.resultado.dados and self.resultado.dados.emitente
@@ -527,6 +437,19 @@ class JanelaGuia(Janela):
             if not self.ativo:
                 return
             config = self.app.config
+            if self._uf_indisponivel and self._uf_travada(config):
+                self.fila.put(
+                    (
+                        "situacao",
+                        (
+                            "UF",
+                            f"UF {self.uf} indisponível no GNRE — monitorando; "
+                            "o lote será reenviado quando ela voltar",
+                        ),
+                    )
+                )
+                intervalo = 120
+                continue
             try:
                 recuperacao = baixar_pdf_recibo(
                     self.recibo,
@@ -566,28 +489,137 @@ class JanelaGuia(Janela):
                 self.ativo = False
                 self.fila.put(("pdf", recuperacao.pdf_path))
                 return
-            if codigo in {"402", "403"} and not guias_pagaveis(recuperacao.guias):
+            if codigo == "402" and not guias_pagaveis(recuperacao.guias):
                 self.ativo = False
                 self.fila.put(
                     (
                         "erro",
                         f"O portal concluiu o recibo {self.recibo} sem emitir guia "
-                        f"({codigo}: {descricao}). Não há guia para pagar; corrija "
-                        "o motivo e emita de novo.",
+                        f"({codigo}: {descricao}). Não há guia para pagar; confira "
+                        "no portal e, se preciso, emita de novo.",
                     )
                 )
                 return
-            if codigo == "404":
-                self.ativo = False
-                self.fila.put(
-                    (
-                        "erro",
-                        f"O portal descartou o lote do recibo {self.recibo} "
-                        f"(404: {descricao}). Emita de novo para reenviar; nada foi "
-                        "pago nem emitido.",
+            if codigo in {"404", "403"} and not guias_pagaveis(recuperacao.guias):
+                # 404 e 403 sem guia são falhas do processamento do portal
+                # (não do certificado). Reenviar o mesmo lote é seguro: o
+                # portal deduplica por CT-e e não cria guia duplicada.
+                self._codigo_portal = codigo
+                if not self._aviso_404:
+                    self._aviso_404 = True
+                    motivo = (
+                        "o lote falhou no processamento"
+                        if codigo == "404"
+                        else "a guia foi invalidada no processamento"
                     )
-                )
-                return
+                    self.fila.put(
+                        (
+                            "aviso",
+                            f"O portal devolveu {codigo} para o recibo {self.recibo}: "
+                            f"{motivo} e nenhuma guia foi gerada. É do portal, não do "
+                            "certificado. O app vai reenviar o lote e continuar "
+                            "consultando por até 4 horas; se a guia sair, o PDF é "
+                            "entregue e aberto sozinho.",
+                        )
+                    )
+                    if self._uf_travada(config):
+                        self.fila.put(
+                            (
+                                "situacao",
+                                (
+                                    "UF",
+                                    f"UF {self.uf} indisponível no GNRE — "
+                                    "monitorando; o lote será reenviado quando "
+                                    "ela voltar",
+                                ),
+                            )
+                        )
+                        intervalo = 120
+                        continue
+                if self._lote_xml and time.monotonic() >= self._proximo_reenvio:
+                    if self._uf_travada(config):
+                        self.fila.put(
+                            (
+                                "situacao",
+                                (
+                                    "UF",
+                                    f"UF {self.uf} indisponível no GNRE — "
+                                    "aguardando voltar para reenviar o lote",
+                                ),
+                            )
+                        )
+                        intervalo = 120
+                        continue
+                    self._reenvios_404 += 1
+                    self._proximo_reenvio = time.monotonic() + self._espera_reenvio
+                    self._espera_reenvio = min(self._espera_reenvio * 2, 3600)
+                    self.fila.put(
+                        (
+                            "aviso",
+                            "O portal não liberou o lote; reenviando como novo "
+                            f"lote (tentativa {self._reenvios_404})...",
+                        )
+                    )
+                    try:
+                        recepcao = reenviar_lote(
+                            self._lote_xml, config=config, ambiente=self.ambiente
+                        )
+                    except Exception as erro:
+                        self.fila.put(
+                            (
+                                "aviso",
+                                f"O reenvio falhou ({erro}); sigo consultando o "
+                                "recibo atual.",
+                            )
+                        )
+                    else:
+                        novo = str(recepcao.get("numero_recibo") or "")
+                        situacao_nova = recepcao.get("situacao") or {}
+                        if novo and novo != self.recibo:
+                            antigo = self.recibo
+                            self.recibo = novo
+                            self.resultado.numero_recibo = novo
+                            self.resultado.situacao = situacao_nova
+                            self._aviso_404 = False
+                            self.fila.put(("novo_recibo", (antigo, novo)))
+                            self.fila.put(
+                                (
+                                    "aviso",
+                                    f"O portal aceitou um novo lote: recibo {novo} "
+                                    f"({situacao_nova.get('codigo')}: "
+                                    f"{situacao_nova.get('descricao')}). Seguindo por ele.",
+                                )
+                            )
+                        else:
+                            self.fila.put(
+                                (
+                                    "aviso",
+                                    "O portal devolveu o mesmo recibo "
+                                    f"({self.recibo}); seguindo a consulta.",
+                                )
+                            )
+                            self.fila.put(
+                                (
+                                    "situacao",
+                                    (
+                                        str(situacao_nova.get("codigo") or ""),
+                                        str(situacao_nova.get("descricao") or ""),
+                                    ),
+                                )
+                            )
+                else:
+                    self.fila.put(
+                        (
+                            "situacao",
+                            (
+                                codigo,
+                                "lote com erro no portal — aguardando liberação; "
+                                "tentando recuperar",
+                            ),
+                        )
+                    )
+                intervalo = 60
+                continue
             if codigo == "603":
                 self.fila.put(
                     (
@@ -599,13 +631,298 @@ class JanelaGuia(Janela):
             intervalo = 60
         if self.ativo:
             self.ativo = False
-            self.fila.put(
-                (
-                    "erro",
-                    "O portal não concluiu em 4 horas. Emita o mesmo CT-e de novo "
-                    "mais tarde para buscar a guia; nada foi reenviado.",
+            if self._uf_indisponivel:
+                texto = (
+                    f"A UF {self.uf} ficou indisponível no GNRE durante o "
+                    f"acompanhamento e o recibo {self.recibo} não gerou guia. "
+                    "Nada foi emitido; tente de novo quando a UF voltar a "
+                    "responder no portal."
                 )
+            elif self._aviso_404:
+                motivo = (
+                    "erro de processamento"
+                    if self._codigo_portal == "404"
+                    else "guia invalidada no processamento"
+                )
+                texto = (
+                    f"O portal manteve o recibo {self.recibo} com {motivo} "
+                    f"({self._codigo_portal}) por 4 horas, mesmo após "
+                    f"{self._reenvios_404} reenvio(s) do lote, e nenhuma guia foi "
+                    "gerada. Isso é do portal, não do certificado. Emita pelo site "
+                    "do GNRE ou peça a liberação desse lote ao portal; confira "
+                    "no portal antes de pagar qualquer guia."
+                )
+            else:
+                texto = (
+                    "O portal não concluiu em 4 horas. Emita o mesmo CT-e de novo "
+                    "mais tarde para buscar a guia; nada foi reenviado."
+                )
+            self.fila.put(("erro", texto))
+
+
+class PainelGuias(Quadro):
+    """Campo fixo da tela principal com as guias ainda em acompanhamento."""
+
+    COLUNAS = (
+        ("guia", "Guia", 110, "w"),
+        ("recibo", "Recibo", 112, "w"),
+        ("situacao", "Situação", 520, "w"),
+        ("tempo", "Tempo", 58, "center"),
+    )
+
+    def __init__(self, pai: tk.Widget, app: "AppGNRE"):
+        super().__init__(pai, bg=CARTAO)
+        self.app = app
+        self.acompanhamentos: dict[str, Acompanhamento] = {}
+        self._montar()
+        self.after(300, self._processar)
+        self.after(1000, self._relogio)
+
+    def _montar(self) -> None:
+        lista = Quadro(self, bg=CARTAO)
+        lista.pack(fill="x", pady=(0, 4))
+        self.lista = ttk.Treeview(
+            lista,
+            columns=[coluna[0] for coluna in self.COLUNAS],
+            show="headings",
+            style="Chaves.Treeview",
+            selectmode="browse",
+            height=2,
+        )
+        for chave, titulo, largura, ancora in self.COLUNAS:
+            self.lista.heading(chave, text=titulo)
+            self.lista.column(chave, width=largura, anchor=ancora, stretch=False)
+        barra = ttk.Scrollbar(lista, orient="vertical", command=self.lista.yview)
+        self.lista.configure(yscrollcommand=barra.set)
+        self.lista.pack(side="left", fill="x", expand=True)
+        barra.pack(side="right", fill="y")
+        self.lista.bind("<<TreeviewSelect>>", lambda _evento: self._detalhar())
+
+        self.lbl_detalhe = ttk.Label(
+            self, text="", style="Legenda.TLabel", wraplength=640, justify="left"
+        )
+        self.lbl_detalhe.pack(fill="x", pady=(2, 0))
+        self.bind("<Configure>", self._ajustar_wrap)
+
+        botoes = Quadro(self, bg=CARTAO)
+        botoes.pack(fill="x", pady=(6, 2))
+        ttkb.Button(
+            botoes, text="Remover", bootstyle="secondary", command=self._remover
+        ).pack(side="right")
+        self.btn_pdf = ttk.Button(
+            botoes,
+            text="Abrir PDF",
+            style="Acao.TButton",
+            state="disabled",
+            command=self._abrir,
+        )
+        self.btn_pdf.pack(side="right", padx=(0, 8))
+        self.btn_parar = ttkb.Button(
+            botoes,
+            text="Parar",
+            bootstyle="secondary-outline",
+            command=self._parar,
+        )
+        self.btn_parar.pack(side="left")
+
+    def _ajustar_wrap(self, evento) -> None:
+        largura = max(evento.width - 24, 240)
+        if largura != self.lbl_detalhe.cget("wraplength"):
+            self.lbl_detalhe.configure(wraplength=largura)
+
+    def adicionar(self, acompanhamento: Acompanhamento) -> None:
+        self.acompanhamentos[acompanhamento.recibo] = acompanhamento
+        self.lista.insert(
+            "",
+            "end",
+            iid=acompanhamento.recibo,
+            values=self._valores(acompanhamento),
+        )
+        self.selecionar(acompanhamento.recibo)
+        self.app._painel_guias_atualizado()
+
+    def selecionar(self, recibo: str) -> None:
+        if self.lista.exists(recibo):
+            self.lista.selection_set(recibo)
+            self.lista.focus(recibo)
+            self.lista.see(recibo)
+            self._detalhar()
+
+    def sem_guias(self) -> bool:
+        return not self.acompanhamentos
+
+    def _valores(self, acompanhamento: Acompanhamento) -> tuple:
+        texto = " ".join(acompanhamento.status.split())
+        if len(texto) > 110:
+            texto = texto[:109] + "…"
+        return (
+            acompanhamento.rotulo,
+            acompanhamento.recibo,
+            texto,
+            acompanhamento.tempo(),
+        )
+
+    def _atualizar_linha(self, acompanhamento: Acompanhamento) -> None:
+        if self.lista.exists(acompanhamento.recibo):
+            self.lista.item(
+                acompanhamento.recibo, values=self._valores(acompanhamento)
             )
+
+    def _selecionado(self) -> Acompanhamento | None:
+        selecao = self.lista.selection()
+        return self.acompanhamentos.get(selecao[0]) if selecao else None
+
+    def _reapontar(self, acompanhamento: Acompanhamento, antigo: str, novo: str) -> None:
+        self.acompanhamentos.pop(antigo, None)
+        self.acompanhamentos[novo] = acompanhamento
+        if Acompanhamento._por_recibo.get(antigo) is acompanhamento:
+            Acompanhamento._por_recibo.pop(antigo, None)
+        Acompanhamento._por_recibo[novo] = acompanhamento
+        if self.lista.exists(antigo):
+            self.lista.delete(antigo)
+        if not self.lista.exists(novo):
+            self.lista.insert(
+                "", "end", iid=novo, values=self._valores(acompanhamento)
+            )
+        self.selecionar(novo)
+        self.app._log(
+            f"O portal aceitou um lote novo para o CT-e: recibo {novo} "
+            f"(antes {antigo}); o acompanhamento segue por ele."
+        )
+
+    def _detalhar(self) -> None:
+        acompanhamento = self._selecionado()
+        if acompanhamento is None:
+            self.lbl_detalhe.configure(text="", foreground=TEXTO_SUAVE)
+            self.btn_pdf.configure(state="disabled")
+            self.btn_parar.configure(state="disabled")
+            return
+        self.lbl_detalhe.configure(
+            text=acompanhamento.status,
+            foreground=PERIGO if acompanhamento.falhou else TEXTO_SUAVE,
+        )
+        self.btn_pdf.configure(
+            state="normal" if acompanhamento.destino else "disabled"
+        )
+        self.btn_parar.configure(
+            state="disabled"
+            if (acompanhamento.pronta or acompanhamento.falhou or not acompanhamento.ativo)
+            else "normal"
+        )
+
+    def _processar(self) -> None:
+        if not self.winfo_exists():
+            return
+        for acompanhamento in list(self.acompanhamentos.values()):
+            mudou = False
+            try:
+                while True:
+                    tipo, dado = acompanhamento.fila.get_nowait()
+                    if tipo == "aviso":
+                        acompanhamento.status = dado
+                        self.app._log(dado)
+                    elif tipo == "situacao":
+                        codigo, descricao = dado
+                        if codigo == "UF":
+                            texto = descricao
+                        else:
+                            texto = f"Portal: {codigo or 'processando'}"
+                            if descricao:
+                                texto += f" — {descricao}"
+                        if texto != acompanhamento.status:
+                            self.app._log(f"{acompanhamento.rotulo}: {texto}")
+                        acompanhamento.status = texto
+                    elif tipo == "pdf":
+                        self._entregar(acompanhamento)
+                    elif tipo == "novo_recibo":
+                        self._reapontar(acompanhamento, *dado)
+                    elif tipo == "erro":
+                        acompanhamento.status = dado
+                        acompanhamento.falhou = True
+                        acompanhamento.encerrar()
+                        self.app._log(f"ERRO: {dado}")
+                        self.bell()
+                    mudou = True
+            except queue.Empty:
+                pass
+            if mudou:
+                self._atualizar_linha(acompanhamento)
+                if self._selecionado() is acompanhamento:
+                    self._detalhar()
+                self.app._painel_guias_atualizado()
+        self.after(300, self._processar)
+
+    def _entregar(self, acompanhamento: Acompanhamento) -> None:
+        acompanhamento.pronta = True
+        acompanhamento.encerrar()
+        destino = self.app._entregar_pdf(acompanhamento.resultado)
+        if destino is None:
+            acompanhamento.status = (
+                "Guia baixada, mas não consegui salvar o PDF na pasta das guias."
+            )
+            acompanhamento.falhou = True
+            self.app._log(
+                "ERRO: a guia foi baixada, mas não consegui salvar o PDF na pasta "
+                "das guias."
+            )
+            return
+        acompanhamento.destino = destino
+        acompanhamento.status = f"Guia pronta: {destino.name}"
+        self.app.var_status.set(f"Guia pronta para pagamento: {destino.name}")
+        if acompanhamento.resultado.pdf_local and acompanhamento.recibo:
+            self.app._retomar_pdf(acompanhamento.resultado, silencioso=True)
+        self.bell()
+        self.app._painel_guias_atualizado()
+        self.app._notificar_guia(acompanhamento)
+
+    def _relogio(self) -> None:
+        if not self.winfo_exists():
+            return
+        for acompanhamento in list(self.acompanhamentos.values()):
+            if acompanhamento.ativo:
+                self._atualizar_linha(acompanhamento)
+        self.after(1000, self._relogio)
+
+    def _abrir(self) -> None:
+        acompanhamento = self._selecionado()
+        if acompanhamento is not None and acompanhamento.destino is not None:
+            self.app._abrir_pdf(acompanhamento.destino)
+
+    def _parar(self) -> None:
+        acompanhamento = self._selecionado()
+        if acompanhamento is None or acompanhamento.pronta:
+            return
+        acompanhamento.encerrar()
+        acompanhamento.status = (
+            "A guia continua no portal. Emita o mesmo CT-e de novo para "
+            "buscar o PDF quando o portal concluir."
+        )
+        acompanhamento.falhou = True
+        self._atualizar_linha(acompanhamento)
+        self._detalhar()
+
+    def _remover(self) -> None:
+        acompanhamento = self._selecionado()
+        if acompanhamento is None:
+            return
+        if (
+            acompanhamento.ativo
+            and not acompanhamento.pronta
+            and not messagebox.askyesno(
+                "Remover guia",
+                "Remover e parar de acompanhar esta guia?\n"
+                "A guia continua no portal e pode ser buscada emitindo o mesmo "
+                "CT-e de novo.",
+                parent=self,
+            )
+        ):
+            return
+        acompanhamento.encerrar()
+        self.acompanhamentos.pop(acompanhamento.recibo, None)
+        if self.lista.exists(acompanhamento.recibo):
+            self.lista.delete(acompanhamento.recibo)
+        self._detalhar()
+        self.app._painel_guias_atualizado()
 
 
 def _data_do_historico(valor: str) -> str:
@@ -659,6 +976,307 @@ def _pdf_na_pasta(pasta: Path, uf: str, cte: str) -> Path | None:
     return None
 
 
+def por_estado(linhas: list[dict]) -> dict[str, list[dict]]:
+    grupos: dict[str, list[dict]] = {}
+    for linha in linhas:
+        grupos.setdefault(linha["uf"] or "—", []).append(linha)
+    for guias in grupos.values():
+        guias.sort(key=lambda linha: linha["data"])
+    return dict(sorted(grupos.items()))
+
+
+def exportar_relatorio_excel(destino: Path, rotulo: str, linhas: list[dict]) -> None:
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    borda = Border(*(4 * [Side(style="thin", color="D9D9D9")]))
+    cabecalho = PatternFill("solid", fgColor="009999")
+    cabecalho_fonte = Font(bold=True, color="FFFFFF")
+    subtotal_fonte = Font(bold=True)
+    moeda = 'R$ #,##0.00'
+    grupos = por_estado(linhas)
+    gerado_em = datetime.now().strftime("%d/%m/%Y às %H:%M")
+
+    pasta = Workbook()
+    resumo = pasta.active
+    resumo.title = "Resumo por UF"
+    resumo["A1"] = f"Relatório de guias · {rotulo}"
+    resumo["A1"].font = Font(bold=True, size=13)
+    resumo["A2"] = f"Gerado em {gerado_em}"
+    resumo["A2"].font = Font(italic=True, size=9, color="555555")
+    resumo.append([])
+    resumo.append(["UF", "Guias", "Mercadoria", "Valor CT-e", "Valor guia"])
+    for celula in resumo[resumo.max_row]:
+        celula.fill = cabecalho
+        celula.font = cabecalho_fonte
+        celula.alignment = Alignment(horizontal="center")
+        celula.border = borda
+    for uf, guias in grupos.items():
+        resumo.append(
+            [
+                uf,
+                len(guias),
+                round(sum(l.get("valor_mercadoria_num", 0) for l in guias), 2),
+                round(sum(l.get("valor_cte_num", 0) for l in guias), 2),
+                round(sum(l["valor_num"] for l in guias), 2),
+            ]
+        )
+        for celula in resumo[resumo.max_row]:
+            celula.border = borda
+        for coluna in (3, 4, 5):
+            resumo.cell(resumo.max_row, coluna).number_format = moeda
+    resumo.append(
+        [
+            "Total geral",
+            len(linhas),
+            round(sum(l.get("valor_mercadoria_num", 0) for l in linhas), 2),
+            round(sum(l.get("valor_cte_num", 0) for l in linhas), 2),
+            round(sum(l["valor_num"] for l in linhas), 2),
+        ]
+    )
+    for celula in resumo[resumo.max_row]:
+        celula.font = subtotal_fonte
+        celula.border = borda
+    for coluna in (3, 4, 5):
+        resumo.cell(resumo.max_row, coluna).number_format = moeda
+    resumo.column_dimensions["A"].width = 16
+    resumo.column_dimensions["B"].width = 10
+    for letra in ("C", "D", "E"):
+        resumo.column_dimensions[letra].width = 18
+
+    guias_folha = pasta.create_sheet("Guias")
+    guias_folha.append(
+        ["Data", "UF", "CT-e", "Valor mercadoria", "Valor CT-e", "Valor guia"]
+    )
+    for celula in guias_folha[1]:
+        celula.fill = cabecalho
+        celula.font = cabecalho_fonte
+        celula.alignment = Alignment(horizontal="center")
+        celula.border = borda
+    guias_folha.freeze_panes = "A2"
+    for uf, guias in grupos.items():
+        for linha in guias:
+            guias_folha.append(
+                [
+                    _data_do_historico(linha["data"]),
+                    linha["uf"],
+                    linha["cte"],
+                    round(linha.get("valor_mercadoria_num", 0), 2) or "",
+                    round(linha.get("valor_cte_num", 0), 2) or "",
+                    round(linha["valor_num"], 2),
+                ]
+            )
+            for celula in guias_folha[guias_folha.max_row]:
+                celula.border = borda
+            for coluna in (4, 5, 6):
+                guias_folha.cell(guias_folha.max_row, coluna).number_format = moeda
+                guias_folha.cell(guias_folha.max_row, coluna).alignment = Alignment(
+                    horizontal="right"
+                )
+        guias_folha.append(
+            [
+                f"Subtotal {uf} ({len(guias)} guia(s))",
+                "",
+                "",
+                round(sum(l.get("valor_mercadoria_num", 0) for l in guias), 2) or "",
+                round(sum(l.get("valor_cte_num", 0) for l in guias), 2) or "",
+                round(sum(l["valor_num"] for l in guias), 2),
+            ]
+        )
+        for celula in guias_folha[guias_folha.max_row]:
+            celula.font = subtotal_fonte
+            celula.border = borda
+        for coluna in (4, 5, 6):
+            guias_folha.cell(guias_folha.max_row, coluna).number_format = moeda
+    guias_folha.append(
+        [
+            f"Total geral ({len(linhas)} guia(s))",
+            "",
+            "",
+            round(sum(l.get("valor_mercadoria_num", 0) for l in linhas), 2) or "",
+            round(sum(l.get("valor_cte_num", 0) for l in linhas), 2) or "",
+            round(sum(l["valor_num"] for l in linhas), 2),
+        ]
+    )
+    for celula in guias_folha[guias_folha.max_row]:
+        celula.font = subtotal_fonte
+        celula.border = borda
+    for coluna in (4, 5, 6):
+        guias_folha.cell(guias_folha.max_row, coluna).number_format = moeda
+    guias_folha.append([])
+    guias_folha.append([f"Relatório gerado em {gerado_em}"])
+    guias_folha.cell(guias_folha.max_row, 1).font = Font(
+        italic=True, size=9, color="555555"
+    )
+    for letra, largura in {"A": 26, "B": 6, "C": 10, "D": 18, "E": 16, "F": 14}.items():
+        guias_folha.column_dimensions[letra].width = largura
+
+    pasta.save(destino)
+
+
+def exportar_relatorio_pdf(destino: Path, rotulo: str, linhas: list[dict]) -> None:
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    estilos = getSampleStyleSheet()
+    titulo = ParagraphStyle(
+        "TituloRelatorio",
+        parent=estilos["Heading2"],
+        fontName="Helvetica-Bold",
+        fontSize=14,
+        spaceAfter=2,
+    )
+    legenda = ParagraphStyle(
+        "LegendaRelatorio",
+        parent=estilos["Normal"],
+        fontSize=9,
+        textColor=colors.HexColor("#555555"),
+    )
+    estado = ParagraphStyle(
+        "EstadoRelatorio",
+        parent=estilos["Heading3"],
+        fontName="Helvetica-Bold",
+        fontSize=10.5,
+        spaceBefore=10,
+        spaceAfter=3,
+    )
+    grupos = por_estado(linhas)
+    total_geral = sum(l["valor_num"] for l in linhas)
+
+    documento = SimpleDocTemplate(
+        str(destino),
+        pagesize=A4,
+        leftMargin=15 * mm,
+        rightMargin=15 * mm,
+        topMargin=14 * mm,
+        bottomMargin=14 * mm,
+        title=f"Relatório de guias {rotulo}",
+    )
+    base = TableStyle(
+        [
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D9D9D9")),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ]
+    )
+    estilo_cabecalho = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#009999")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+    ]
+    elementos = [
+        Paragraph("Relatório de guias", titulo),
+        Paragraph(
+            f"Período: {rotulo} · {len(linhas)} guia(s) · "
+            f"Total geral {_formatar_moeda(total_geral)}",
+            legenda,
+        ),
+        Paragraph(
+            f"Gerado em {datetime.now().strftime('%d/%m/%Y às %H:%M')}",
+            legenda,
+        ),
+        Spacer(1, 8),
+        Paragraph("Resumo por estado", estado),
+    ]
+    resumo = [["UF", "Guias", "Mercadoria", "Vlr. CT-e", "Vlr. guia"]]
+    for uf, guias in grupos.items():
+        resumo.append(
+            [
+                uf,
+                str(len(guias)),
+                _formatar_moeda(sum(l.get("valor_mercadoria_num", 0) for l in guias)),
+                _formatar_moeda(sum(l.get("valor_cte_num", 0) for l in guias)),
+                _formatar_moeda(sum(l["valor_num"] for l in guias)),
+            ]
+        )
+    resumo.append(
+        [
+            "Total geral",
+            str(len(linhas)),
+            _formatar_moeda(sum(l.get("valor_mercadoria_num", 0) for l in linhas)),
+            _formatar_moeda(sum(l.get("valor_cte_num", 0) for l in linhas)),
+            _formatar_moeda(total_geral),
+        ]
+    )
+    tabela_resumo = Table(
+        resumo, colWidths=[55, 45, 140, 130, 130], hAlign="LEFT"
+    )
+    tabela_resumo.setStyle(
+        TableStyle(
+            base.getCommands()
+            + estilo_cabecalho
+            + [
+                ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
+                ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+                ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F0F7F7")),
+            ]
+        )
+    )
+    elementos.append(tabela_resumo)
+
+    for uf, guias in grupos.items():
+        total_uf = sum(l["valor_num"] for l in guias)
+        elementos.append(
+            Paragraph(
+                f"{uf} — {len(guias)} guia(s) · {_formatar_moeda(total_uf)}",
+                estado,
+            )
+        )
+        dados = [["Data", "UF", "CT-e", "Mercadoria", "Vlr. CT-e", "Vlr. guia"]]
+        for linha in guias:
+            mercadoria = linha.get("valor_mercadoria_num", 0)
+            valor_cte = linha.get("valor_cte_num", 0)
+            dados.append(
+                [
+                    _data_do_historico(linha["data"]),
+                    linha["uf"],
+                    linha["cte"],
+                    _formatar_moeda(mercadoria) if mercadoria else "—",
+                    _formatar_moeda(valor_cte) if valor_cte else "—",
+                    _formatar_moeda(linha["valor_num"]),
+                ]
+            )
+        dados.append(
+            [
+                "Subtotal",
+                "",
+                "",
+                _formatar_moeda(
+                    sum(l.get("valor_mercadoria_num", 0) for l in guias)
+                ),
+                _formatar_moeda(sum(l.get("valor_cte_num", 0) for l in guias)),
+                _formatar_moeda(total_uf),
+            ]
+        )
+        tabela = Table(
+            dados, colWidths=[78, 32, 52, 110, 110, 110], hAlign="LEFT", repeatRows=1
+        )
+        tabela.setStyle(
+            TableStyle(
+                base.getCommands()
+                + estilo_cabecalho
+                + [
+                    ("ALIGN", (3, 0), (-1, -1), "RIGHT"),
+                    ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+                    ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F0F7F7")),
+                ]
+            )
+        )
+        elementos.append(tabela)
+
+    elementos.append(Spacer(1, 10))
+    elementos.append(
+        Paragraph(
+            f"<b>Total geral: {_formatar_moeda(total_geral)}</b> · {len(linhas)} guia(s)",
+            estilos["Normal"],
+        )
+    )
+    documento.build(elementos)
+
+
 def carregar_historico(
     config: ConfigGNRE | None, pasta_guias: Path
 ) -> list[dict]:
@@ -681,6 +1299,7 @@ def carregar_historico(
         return str(achado) if achado else ""
 
     indice = ler(config.indice_guias) if config else None
+    xmls_cte = relatorio_online.xmls_por_cte(DADOS_DIR)
     if isinstance(indice, dict):
         for item in indice.values():
             if not isinstance(item, dict):
@@ -688,6 +1307,13 @@ def carregar_historico(
             chave = str(item.get("chave") or "")
             uf = str(item.get("uf") or "")
             cte = numero_do_documento(chave) if chave else ""
+            if item.get("valor_mercadoria"):
+                mercadoria = _numero_do_historico(item.get("valor_mercadoria"))
+                valor_cte_num = _numero_do_historico(item.get("valor_cte"))
+            else:
+                mercadoria, valor_cte_num = relatorio_online.valores_do_xml(
+                    xmls_cte.get(cte.zfill(9)) if cte else None
+                )
             documento = (
                 f"Recibo {item.get('recibo')}"
                 if item.get("recibo")
@@ -703,6 +1329,8 @@ def carregar_historico(
                     "cte": cte,
                     "valor": _valor_do_historico(item.get("valor")),
                     "valor_num": _numero_do_historico(item.get("valor")),
+                    "valor_mercadoria_num": mercadoria,
+                    "valor_cte_num": valor_cte_num,
                     "documento": documento,
                     "pdf": pdf_do_item(uf, cte, str(item.get("pdf") or "")),
                 }
@@ -718,6 +1346,17 @@ def carregar_historico(
             identificador = str(item.get("identificador") or "")
             if len(identificador) > 34:
                 identificador = identificador[:31] + "..."
+            if item.get("valor_mercadoria"):
+                mercadoria = _numero_do_historico(item.get("valor_mercadoria"))
+                valor_cte_num = _numero_do_historico(item.get("valor_cte"))
+            elif item.get("xml"):
+                mercadoria, valor_cte_num = relatorio_online.valores_do_xml(
+                    item.get("xml")
+                )
+            else:
+                mercadoria, valor_cte_num = relatorio_online.valores_do_xml(
+                    xmls_cte.get(cte.zfill(9)) if cte else None
+                )
             linhas.append(
                 {
                     "data": str(item.get("data_hora") or ""),
@@ -726,6 +1365,8 @@ def carregar_historico(
                     "cte": cte,
                     "valor": _valor_do_historico(item.get("valor")),
                     "valor_num": _numero_do_historico(item.get("valor")),
+                    "valor_mercadoria_num": mercadoria,
+                    "valor_cte_num": valor_cte_num,
                     "documento": identificador,
                     "pdf": pdf_do_item(uf, cte, str(item.get("pdf") or "")),
                 }
@@ -1023,12 +1664,7 @@ class JanelaHistorico(Janela):
 
     @staticmethod
     def _por_estado(linhas: list[dict]) -> dict[str, list[dict]]:
-        grupos: dict[str, list[dict]] = {}
-        for linha in linhas:
-            grupos.setdefault(linha["uf"] or "—", []).append(linha)
-        for guias in grupos.values():
-            guias.sort(key=lambda linha: linha["data"])
-        return dict(sorted(grupos.items()))
+        return por_estado(linhas)
 
     def _exportar(self) -> None:
         linhas = self._filtradas
@@ -1068,232 +1704,10 @@ class JanelaHistorico(Janela):
         )
 
     def _exportar_excel(self, destino: Path, rotulo: str, linhas: list[dict]) -> None:
-        from openpyxl import Workbook
-        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-
-        borda = Border(*(4 * [Side(style="thin", color="D9D9D9")]))
-        cabecalho = PatternFill("solid", fgColor="009999")
-        cabecalho_fonte = Font(bold=True, color="FFFFFF")
-        subtotal_fonte = Font(bold=True)
-        moeda = 'R$ #,##0.00'
-        grupos = self._por_estado(linhas)
-
-        pasta = Workbook()
-        resumo = pasta.active
-        resumo.title = "Resumo por UF"
-        resumo["A1"] = f"Relatório de guias · {rotulo}"
-        resumo["A1"].font = Font(bold=True, size=13)
-        resumo.append([])
-        resumo.append(["UF", "Guias", "Valor"])
-        for celula in resumo[3]:
-            celula.fill = cabecalho
-            celula.font = cabecalho_fonte
-            celula.alignment = Alignment(horizontal="center")
-            celula.border = borda
-        for uf, guias in grupos.items():
-            resumo.append(
-                [uf, len(guias), round(sum(l["valor_num"] for l in guias), 2)]
-            )
-            for celula in resumo[resumo.max_row]:
-                celula.border = borda
-            resumo.cell(resumo.max_row, 3).number_format = moeda
-        resumo.append(
-            ["Total geral", len(linhas), round(sum(l["valor_num"] for l in linhas), 2)]
-        )
-        for celula in resumo[resumo.max_row]:
-            celula.font = subtotal_fonte
-            celula.border = borda
-        resumo.cell(resumo.max_row, 3).number_format = moeda
-        resumo.column_dimensions["A"].width = 16
-        resumo.column_dimensions["B"].width = 10
-        resumo.column_dimensions["C"].width = 18
-
-        guias_folha = pasta.create_sheet("Guias")
-        guias_folha.append(
-            ["Data", "Ambiente", "UF", "CT-e", "Recibo / identificador", "Valor"]
-        )
-        for celula in guias_folha[1]:
-            celula.fill = cabecalho
-            celula.font = cabecalho_fonte
-            celula.alignment = Alignment(horizontal="center")
-            celula.border = borda
-        guias_folha.freeze_panes = "A2"
-        for uf, guias in grupos.items():
-            for linha in guias:
-                guias_folha.append(
-                    [
-                        _data_do_historico(linha["data"]),
-                        linha["ambiente"],
-                        linha["uf"],
-                        linha["cte"],
-                        linha["documento"],
-                        round(linha["valor_num"], 2),
-                    ]
-                )
-                for celula in guias_folha[guias_folha.max_row]:
-                    celula.border = borda
-                guias_folha.cell(guias_folha.max_row, 6).number_format = moeda
-            guias_folha.append(
-                [
-                    f"Subtotal {uf} ({len(guias)} guia(s))",
-                    "",
-                    "",
-                    "",
-                    "",
-                    round(sum(l["valor_num"] for l in guias), 2),
-                ]
-            )
-            for celula in guias_folha[guias_folha.max_row]:
-                celula.font = subtotal_fonte
-                celula.border = borda
-            guias_folha.cell(guias_folha.max_row, 6).number_format = moeda
-        guias_folha.append(
-            [
-                f"Total geral ({len(linhas)} guia(s))",
-                "",
-                "",
-                "",
-                "",
-                round(sum(l["valor_num"] for l in linhas), 2),
-            ]
-        )
-        for celula in guias_folha[guias_folha.max_row]:
-            celula.font = subtotal_fonte
-            celula.border = borda
-        guias_folha.cell(guias_folha.max_row, 6).number_format = moeda
-        for letra, largura in {"A": 18, "B": 12, "C": 6, "D": 10, "E": 48, "F": 14}.items():
-            guias_folha.column_dimensions[letra].width = largura
-
-        pasta.save(destino)
+        exportar_relatorio_excel(destino, rotulo, linhas)
 
     def _exportar_pdf(self, destino: Path, rotulo: str, linhas: list[dict]) -> None:
-        from reportlab.lib import colors
-        from reportlab.lib.pagesizes import A4
-        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-        from reportlab.lib.units import mm
-        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-
-        estilos = getSampleStyleSheet()
-        titulo = ParagraphStyle(
-            "TituloRelatorio",
-            parent=estilos["Heading2"],
-            fontName="Helvetica-Bold",
-            fontSize=14,
-            spaceAfter=2,
-        )
-        legenda = ParagraphStyle(
-            "LegendaRelatorio",
-            parent=estilos["Normal"],
-            fontSize=9,
-            textColor=colors.HexColor("#555555"),
-        )
-        estado = ParagraphStyle(
-            "EstadoRelatorio",
-            parent=estilos["Heading3"],
-            fontName="Helvetica-Bold",
-            fontSize=10.5,
-            spaceBefore=10,
-            spaceAfter=3,
-        )
-        grupos = self._por_estado(linhas)
-        total_geral = sum(l["valor_num"] for l in linhas)
-
-        documento = SimpleDocTemplate(
-            str(destino),
-            pagesize=A4,
-            leftMargin=15 * mm,
-            rightMargin=15 * mm,
-            topMargin=14 * mm,
-            bottomMargin=14 * mm,
-            title=f"Relatório de guias {rotulo}",
-        )
-        base = TableStyle(
-            [
-                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D9D9D9")),
-                ("FONTSIZE", (0, 0), (-1, -1), 8),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ]
-        )
-        estilo_cabecalho = [
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#009999")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ]
-        elementos = [
-            Paragraph("Relatório de guias", titulo),
-            Paragraph(
-                f"Período: {rotulo} · {len(linhas)} guia(s) · "
-                f"Total geral {_formatar_moeda(total_geral)}",
-                legenda,
-            ),
-            Spacer(1, 8),
-            Paragraph("Resumo por estado", estado),
-        ]
-        resumo = [["UF", "Guias", "Valor"]]
-        for uf, guias in grupos.items():
-            resumo.append([uf, str(len(guias)), _formatar_moeda(sum(l["valor_num"] for l in guias))])
-        resumo.append(["Total geral", str(len(linhas)), _formatar_moeda(total_geral)])
-        tabela_resumo = Table(resumo, colWidths=[70, 60, 110], hAlign="LEFT")
-        tabela_resumo.setStyle(
-            TableStyle(
-                base.getCommands()
-                + estilo_cabecalho
-                + [
-                    ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
-                    ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-                    ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F0F7F7")),
-                ]
-            )
-        )
-        elementos.append(tabela_resumo)
-
-        for uf, guias in grupos.items():
-            total_uf = sum(l["valor_num"] for l in guias)
-            elementos.append(
-                Paragraph(
-                    f"{uf} — {len(guias)} guia(s) · {_formatar_moeda(total_uf)}",
-                    estado,
-                )
-            )
-            dados = [["Data", "Ambiente", "CT-e", "Recibo / identificador", "Valor"]]
-            for linha in guias:
-                documento_recibo = linha["documento"]
-                if len(documento_recibo) > 46:
-                    documento_recibo = documento_recibo[:45] + "…"
-                dados.append(
-                    [
-                        _data_do_historico(linha["data"]),
-                        linha["ambiente"],
-                        linha["cte"],
-                        documento_recibo,
-                        _formatar_moeda(linha["valor_num"]),
-                    ]
-                )
-            dados.append(["Subtotal", "", "", "", _formatar_moeda(total_uf)])
-            tabela = Table(
-                dados, colWidths=[72, 62, 42, 232, 72], hAlign="LEFT", repeatRows=1
-            )
-            tabela.setStyle(
-                TableStyle(
-                    base.getCommands()
-                    + estilo_cabecalho
-                    + [
-                        ("ALIGN", (4, 0), (-1, -1), "RIGHT"),
-                        ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
-                        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#F0F7F7")),
-                    ]
-                )
-            )
-            elementos.append(tabela)
-
-        elementos.append(Spacer(1, 10))
-        elementos.append(
-            Paragraph(
-                f"<b>Total geral: {_formatar_moeda(total_geral)}</b> · {len(linhas)} guia(s)",
-                estilos["Normal"],
-            )
-        )
-        documento.build(elementos)
+        exportar_relatorio_pdf(destino, rotulo, linhas)
 
     def _selecionada(self) -> dict | None:
         selecao = self.lista.selection()
@@ -1315,6 +1729,490 @@ class JanelaHistorico(Janela):
             "Use 'Abrir pasta' para conferir se o arquivo foi movido.",
             parent=self,
         )
+
+
+class JanelaRelatorioOnline(Janela):
+    """Envio para a planilha do Drive e relatório mensal de todos os PCs."""
+
+    def __init__(self, master: tk.Tk, app: "AppGNRE"):
+        super().__init__(master)
+        self.app = app
+        self.dados = relatorio_online.carregar(DADOS_DIR)
+        self._ocupado = False
+        self.title("Relatório mensal (online)")
+        self.configure(bg=CARTAO)
+        self.resizable(False, False)
+        self.transient(master)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.var_url = tk.StringVar(value=self.dados["url"])
+        self.var_token = tk.StringVar(value=self.dados["token"])
+        self.var_computador = tk.StringVar(value=self.dados["computador"])
+        self.var_ativo = tk.BooleanVar(value=bool(self.dados["ativo"]))
+        self.var_mes = tk.StringVar(value=self._meses()[-1])
+        self.var_homolog = tk.BooleanVar(value=False)
+        self._montar()
+        self._posicionar(master)
+        self._atualizar_status()
+
+    @staticmethod
+    def _meses(quantidade: int = 24) -> list[str]:
+        hoje = date.today()
+        meses: list[str] = []
+        ano, mes = hoje.year, hoje.month
+        for _ in range(quantidade):
+            meses.append(f"{mes:02d}/{ano}")
+            mes -= 1
+            if mes == 0:
+                mes = 12
+                ano -= 1
+        return list(reversed(meses))
+
+    def _posicionar(self, master: tk.Tk) -> None:
+        self.update_idletasks()
+        largura = self.winfo_reqwidth()
+        altura = self.winfo_reqheight()
+        x = master.winfo_rootx() + max(0, (master.winfo_width() - largura) // 2)
+        y = master.winfo_rooty() + max(0, (master.winfo_height() - altura) // 4)
+        self.geometry(f"+{x}+{y}")
+
+    def _montar(self) -> None:
+        Quadro(self, bg=ACENTO, height=3).pack(fill="x", side="top")
+        moldura = ttk.Frame(self, padding=(16, 12))
+        moldura.pack(fill="both", expand=True)
+        ttk.Label(
+            moldura, text="Relatório mensal (online)", style="Secao.TLabel"
+        ).pack(anchor="w")
+        ttk.Label(
+            moldura,
+            text=(
+                "Envia só data, UF, CT-e, valor da guia, valor da mercadoria, "
+                "valor do CT-e e o nome deste computador para a sua planilha no "
+                "Drive (aba de cada mês). O relatório local continua igual."
+            ),
+            style="Legenda.TLabel",
+            wraplength=520,
+            justify="left",
+        ).pack(anchor="w", pady=(4, 10))
+
+        campos = ttk.Frame(moldura)
+        campos.pack(fill="x")
+        ttk.Label(campos, text="URL do Web App:", style="Legenda.TLabel").grid(
+            row=0, column=0, sticky="e", padx=(0, 6), pady=3
+        )
+        ttk.Entry(campos, textvariable=self.var_url, width=58).grid(
+            row=0, column=1, sticky="we", pady=3
+        )
+        ttk.Label(campos, text="Token:", style="Legenda.TLabel").grid(
+            row=1, column=0, sticky="e", padx=(0, 6), pady=3
+        )
+        ttk.Entry(campos, textvariable=self.var_token, width=30).grid(
+            row=1, column=1, sticky="w", pady=3
+        )
+        ttk.Label(campos, text="Computador:", style="Legenda.TLabel").grid(
+            row=2, column=0, sticky="e", padx=(0, 6), pady=3
+        )
+        ttk.Entry(campos, textvariable=self.var_computador, width=30).grid(
+            row=2, column=1, sticky="w", pady=3
+        )
+        ttk.Checkbutton(
+            campos,
+            text="Enviar as guias automaticamente",
+            variable=self.var_ativo,
+        ).grid(row=3, column=1, sticky="w", pady=(3, 0))
+        campos.columnconfigure(1, weight=1)
+
+        acoes = ttk.Frame(moldura)
+        acoes.pack(fill="x", pady=(10, 0))
+        ttk.Button(
+            acoes,
+            text="Salvar e testar",
+            style="Acao.TButton",
+            command=self._salvar,
+        ).pack(side="left")
+        ttk.Button(
+            acoes,
+            text="Enviar pendentes agora",
+            command=self._enviar_pendentes,
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            acoes, text="Abrir planilha", command=self._abrir_planilha
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            acoes, text="Exportar configuração", command=self._exportar_config
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            acoes, text="Importar configuração", command=self._importar_config
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            acoes, text="Como configurar", command=self._instrucoes
+        ).pack(side="left", padx=(8, 0))
+
+        Quadro(moldura, bg=BORDA, height=1).pack(fill="x", pady=(12, 10))
+        baixar = ttk.Frame(moldura)
+        baixar.pack(fill="x")
+        ttk.Label(baixar, text="Mês:", style="Legenda.TLabel").pack(side="left")
+        ttk.Combobox(
+            baixar,
+            textvariable=self.var_mes,
+            values=self._meses(),
+            state="readonly",
+            width=9,
+            font=(self.app.fonte, 9),
+        ).pack(side="left", padx=(4, 12))
+        ttk.Checkbutton(
+            baixar, text="Incluir homologação", variable=self.var_homolog
+        ).pack(side="left")
+        self.btn_baixar = ttk.Button(
+            baixar,
+            text="Baixar relatório mensal",
+            style="Acao.TButton",
+            command=self._baixar,
+        )
+        self.btn_baixar.pack(side="right")
+
+        self.lbl_status = ttk.Label(
+            moldura, text="", style="Legenda.TLabel", wraplength=560, justify="left"
+        )
+        self.lbl_status.pack(anchor="w", pady=(10, 0))
+        ttk.Button(moldura, text="Fechar", command=self.destroy).pack(
+            anchor="e", pady=(10, 0)
+        )
+
+    def _atualizar_status(self) -> None:
+        dados = self.dados
+        if relatorio_online.configurado(dados):
+            texto = f"Ativo · computador {dados['computador']}"
+            if dados.get("ultimo_envio"):
+                texto += f" · último envio {dados['ultimo_envio'][:16].replace('T', ' ')}"
+            texto += f" · {len(dados.get('enviados') or [])} guia(s) já enviadas."
+        elif dados.get("ativo"):
+            texto = "Ativo, mas falta URL ou token."
+        else:
+            texto = "Desligado. O relatório local continua funcionando normalmente."
+        self.lbl_status.configure(text=texto)
+
+    def _dizer(self, texto: str, erro: bool = False) -> None:
+        self.lbl_status.configure(text=texto, foreground=PERIGO if erro else "")
+
+    def _ler_campos(self, avisar: bool = True) -> bool:
+        url = self.var_url.get().strip()
+        token = self.var_token.get().strip()
+        computador = self.var_computador.get().strip()
+        ativo = bool(self.var_ativo.get())
+        if ativo or url or token:
+            if not url.lower().startswith(("https://", "http://")):
+                if avisar:
+                    messagebox.showwarning(
+                        "Relatório online",
+                        "Cole a URL do Web App (termina em /exec).",
+                        parent=self,
+                    )
+                return False
+            if len(token) < 6:
+                if avisar:
+                    messagebox.showwarning(
+                        "Relatório online",
+                        "O token deve ser o mesmo configurado no Apps Script "
+                        "(mínimo 6 caracteres).",
+                        parent=self,
+                    )
+                return False
+            if not computador:
+                if avisar:
+                    messagebox.showwarning(
+                        "Relatório online",
+                        "Informe um nome para este computador (ex.: Escritorio).",
+                        parent=self,
+                    )
+                return False
+        self.dados.update(
+            {"url": url, "token": token, "computador": computador, "ativo": ativo}
+        )
+        try:
+            relatorio_online.salvar(DADOS_DIR, self.dados)
+        except relatorio_online.ErroOnline as erro:
+            if avisar:
+                messagebox.showerror("Relatório online", str(erro), parent=self)
+            return False
+        return True
+
+    def _salvar(self) -> None:
+        if not self._ler_campos():
+            return
+        if not relatorio_online.configurado(self.dados):
+            self._atualizar_status()
+            self._dizer("Configuração salva. O envio está desligado.")
+            return
+        self._dizer("Testando a conexão com a planilha...")
+        self._executar(self._testar_conexao, self._depois_testar)
+
+    def _testar_conexao(self) -> str:
+        return relatorio_online.testar_conexao(DADOS_DIR)
+
+    def _depois_testar(self, planilha: str, erro: str) -> None:
+        self.dados = relatorio_online.carregar(DADOS_DIR)
+        self._atualizar_status()
+        if erro:
+            self._dizer(f"Configuração salva, mas o teste falhou: {erro}", erro=True)
+            return
+        self._dizer("Conectado. Planilha pronta no seu Drive.")
+        self._enviar_pendentes(silencioso=True, diario=True)
+        if planilha:
+            self.app._log(f"Relatório online conectado: {planilha}")
+
+    def _enviar_pendentes(self, silencioso: bool = False, diario: bool = False) -> None:
+        if not self._ler_campos():
+            return
+        if not relatorio_online.configurado(self.dados):
+            self._dizer("Configure URL, token e ative o envio primeiro.", erro=True)
+            return
+        self._dizer("Enviando as guias que faltam...")
+        self._executar(
+            lambda: self._sincronizar(diario),
+            lambda resumo, erro: self._depois_envio(resumo, erro, silencioso),
+        )
+
+    def _sincronizar(self, diario: bool = False) -> dict:
+        return relatorio_online.sincronizar(
+            DADOS_DIR,
+            self.app.config.indice_guias if self.app.config else None,
+            DADOS_DIR,
+            somente_anteriores=diario,
+        )
+
+    def _depois_envio(self, resumo: dict, erro: str, silencioso: bool) -> None:
+        self.dados = relatorio_online.carregar(DADOS_DIR)
+        self._atualizar_status()
+        if erro:
+            self._dizer(f"Não consegui enviar agora: {erro}", erro=True)
+            return
+        enviados = int(resumo.get("enviados") or 0)
+        pendentes = int(resumo.get("pendentes") or 0)
+        adiados = int(resumo.get("adiados") or 0)
+        if enviados:
+            self._dizer(
+                f"{enviados} guia(s) enviadas para a planilha."
+                + (f" {pendentes} ainda pendente(s)." if pendentes else "")
+                + (f" {adiados} de hoje entram no envio da virada." if adiados else "")
+            )
+            self.app._log(f"Relatório online: {enviados} guia(s) enviadas.")
+        elif pendentes:
+            self._dizer(f"{pendentes} guia(s) pendentes; tente de novo em instantes.")
+        elif adiados and not silencioso:
+            self._dizer(
+                f"Nada a enviar agora; {adiados} guia(s) de hoje entram no "
+                "envio da virada do dia."
+            )
+        elif not silencioso:
+            self._dizer("Nada novo para enviar.")
+
+    def _abrir_planilha(self) -> None:
+        if not self._ler_campos():
+            return
+        self._dizer("Buscando o endereço da planilha...")
+        self._executar(
+            lambda: relatorio_online.testar_conexao(DADOS_DIR),
+            self._depois_abrir_planilha,
+        )
+
+    def _depois_abrir_planilha(self, planilha: str, erro: str) -> None:
+        if erro:
+            self._dizer(f"Não consegui abrir a planilha: {erro}", erro=True)
+            return
+        self._dizer("Planilha aberta no navegador.")
+        if planilha:
+            webbrowser.open(planilha, new=2)
+
+    def _instrucoes(self) -> None:
+        guia = RECURSOS / "relatorio_online" / "LEIA-ME.txt"
+        if guia.is_file():
+            try:
+                os.startfile(str(guia))
+                return
+            except OSError:
+                pass
+        messagebox.showinfo(
+            "Como configurar",
+            "1) Abra script.google.com, Novo projeto, e cole o Code.gs.\n"
+            "2) Troque TROQUE-ESTE-TOKEN por uma senha comprida.\n"
+            "3) Implantar > Nova implantação > Aplicativo da web\n"
+            "   (executar como Eu; acesso Qualquer pessoa).\n"
+            "4) Copie a URL /exec e o token para esta tela em todos os PCs.\n"
+            "A planilha é criada sozinha no seu Drive.",
+            parent=self,
+        )
+
+    def _exportar_config(self) -> None:
+        if not self._ler_campos():
+            return
+        if not relatorio_online.configurado(self.dados):
+            self._dizer(
+                "Configure, ative e teste antes de exportar a configuração.",
+                erro=True,
+            )
+            return
+        destino = filedialog.asksaveasfilename(
+            parent=self,
+            title="Salvar configuração do relatório online",
+            initialdir=str(DADOS_DIR),
+            initialfile="relatorio_online_config.json",
+            defaultextension=".json",
+            filetypes=[("Configuração", "*.json")],
+        )
+        if not destino:
+            return
+        try:
+            relatorio_online.exportar_config(DADOS_DIR, destino)
+        except relatorio_online.ErroOnline as erro:
+            messagebox.showerror("Relatório online", str(erro), parent=self)
+            return
+        self._dizer(
+            f"Configuração salva em {destino}. Leve o arquivo aos outros "
+            "computadores e use 'Importar configuração'."
+        )
+        self.app._log(f"Relatório online: configuração exportada para {destino}.")
+
+    def _importar_config(self) -> None:
+        origem = filedialog.askopenfilename(
+            parent=self,
+            title="Abrir configuração do relatório online",
+            initialdir=str(DADOS_DIR),
+            filetypes=[
+                ("Configuração", "*.json"),
+                ("Todos os arquivos", "*.*"),
+            ],
+        )
+        if not origem:
+            return
+        try:
+            dados = relatorio_online.importar_config(origem, DADOS_DIR)
+        except relatorio_online.ErroOnline as erro:
+            messagebox.showerror("Relatório online", str(erro), parent=self)
+            return
+        self.dados = dados
+        self.var_url.set(dados["url"])
+        self.var_token.set(dados["token"])
+        self.var_ativo.set(True)
+        self.var_computador.set(dados["computador"])
+        self._atualizar_status()
+        self.app._log("Relatório online: configuração importada.")
+        self._dizer("Configuração importada. Testando a conexão...")
+        self._executar(self._testar_conexao, self._depois_testar)
+
+    def _executar(self, tarefa, retorno) -> None:
+        if self._ocupado:
+            return
+        self._ocupado = True
+
+        def trabalhar() -> None:
+            resultado = None
+            erro = ""
+            try:
+                resultado = tarefa()
+            except Exception as falha:
+                erro = str(falha)
+            self.after(0, lambda: terminar(resultado, erro))
+
+        def terminar(resultado, erro: str) -> None:
+            self._ocupado = False
+            retorno(resultado, erro)
+
+        threading.Thread(target=trabalhar, daemon=True).start()
+
+    def _baixar(self) -> None:
+        if not self._ler_campos():
+            return
+        if not relatorio_online.configurado(self.dados):
+            self._dizer("Configure URL, token e ative o envio primeiro.", erro=True)
+            return
+        rotulo = self.var_mes.get().strip()
+        try:
+            inicio = datetime.strptime(rotulo, "%m/%Y").date().replace(day=1)
+        except ValueError:
+            self._dizer("Escolha um mês válido.", erro=True)
+            return
+        if inicio.month == 12:
+            seguinte = inicio.replace(year=inicio.year + 1, month=1)
+        else:
+            seguinte = inicio.replace(month=inicio.month + 1)
+        fim = seguinte - timedelta(days=1)
+        de = inicio.strftime("%Y-%m-%d")
+        ate = fim.strftime("%Y-%m-%d")
+        ambiente = "" if self.var_homolog.get() else "1"
+        self.btn_baixar.configure(state="disabled")
+        self._dizer(f"Buscando as guias de {rotulo} na planilha...")
+
+        def buscar():
+            return relatorio_online.baixar(DADOS_DIR, de, ate, ambiente)
+
+        def pronto(resultado, erro: str) -> None:
+            self.btn_baixar.configure(state="normal")
+            if erro:
+                self._dizer(f"Não consegui baixar o relatório: {erro}", erro=True)
+                return
+            registros, meta = resultado
+            if not registros:
+                self._dizer(f"Nenhuma guia encontrada em {rotulo} na planilha.")
+                return
+            linhas = []
+            for registro in registros:
+                linhas.append(
+                    {
+                        "data": f"{registro['data']}T00:00:00",
+                        "ambiente": (
+                            "Homologação"
+                            if registro["ambiente"] == "2"
+                            else "Produção"
+                        ),
+                        "uf": registro["uf"],
+                        "cte": registro["cte"],
+                        "valor": _formatar_moeda(registro["valor"]),
+                        "valor_num": registro["valor"],
+                        "valor_mercadoria_num": registro.get("valor_mercadoria", 0),
+                        "valor_cte_num": registro.get("valor_cte", 0),
+                        "documento": registro["computador"],
+                        "pdf": "",
+                    }
+                )
+            self._salvar_relatorio(rotulo, linhas, meta)
+
+        self._executar(buscar, pronto)
+
+    def _salvar_relatorio(self, rotulo: str, linhas: list[dict], meta: dict) -> None:
+        destino = filedialog.asksaveasfilename(
+            parent=self,
+            title="Salvar relatório mensal online",
+            initialdir=str(self.app._pasta_guias()),
+            initialfile=f"Relatorio mensal online {rotulo.replace('/', '-')}.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Planilha Excel", "*.xlsx"), ("Relatório PDF", "*.pdf")],
+        )
+        if not destino:
+            self._dizer("Download cancelado.")
+            return
+        try:
+            if destino.lower().endswith(".pdf"):
+                exportar_relatorio_pdf(Path(destino), rotulo, linhas)
+            else:
+                exportar_relatorio_excel(Path(destino), rotulo, linhas)
+        except (OSError, ImportError, ValueError) as erro:
+            messagebox.showerror(
+                "Relatório online",
+                f"Não foi possível salvar o relatório: {erro}",
+                parent=self,
+            )
+            return
+        total = sum(linha["valor_num"] for linha in linhas)
+        self._dizer(
+            f"{len(linhas)} guia(s) de {rotulo} · total {_formatar_moeda(total)}. "
+            f"Salvo em {destino}"
+        )
+        self.app._log(
+            f"Relatório mensal online ({rotulo}) salvo: {destino} "
+            f"({len(linhas)} guia(s))."
+        )
+        if meta.get("planilha"):
+            self.app._log(f"Planilha do relatório: {meta['planilha']}")
 
 
 class AppGNRE:
@@ -1365,6 +2263,7 @@ class AppGNRE:
         self._carregar_contexto()
         self.root.after(120, self._processar_fila)
         self.root.after(5000, self._checagem_inicial)
+        self.root.after(3000, self._relatorio_online_ao_abrir)
         self.root.protocol("WM_DELETE_WINDOW", self._fechar)
 
     # ------------------------------------------------------------------
@@ -1597,9 +2496,48 @@ class AppGNRE:
             bootstyle="primary",
         ).pack(side="left", padx=(14, 0))
 
+        self._borda_guias = Quadro(moldura, bg=BORDA)
+        self._borda_guias.pack(fill="x", pady=(0, 6))
+        miolo_guias = Quadro(self._borda_guias, bg=CARTAO)
+        miolo_guias.pack(fill="both", expand=True, padx=1, pady=1)
+        cabecalho_guias = Quadro(miolo_guias, bg=CARTAO)
+        cabecalho_guias.pack(fill="x", padx=12, pady=(7, 5))
+        titulo_guias = Rotulo(
+            cabecalho_guias,
+            text="Guias em acompanhamento",
+            bg=CARTAO,
+            fg=TEXTO,
+            font=(self.fonte, 9, "bold"),
+        )
+        titulo_guias.pack(side="left")
+        self._btn_painel_guias = ttkb.Button(
+            cabecalho_guias,
+            text="Minimizar",
+            bootstyle="secondary-outline",
+            command=self._alternar_painel_guias,
+        )
+        self._btn_painel_guias.pack(side="right")
+        self._lbl_painel_guias = Rotulo(
+            cabecalho_guias,
+            text="o portal conclui e o PDF abre sozinho",
+            bg=CARTAO,
+            fg=TEXTO_SUAVE,
+            font=(self.fonte, 8),
+        )
+        self._lbl_painel_guias.pack(side="right", padx=(0, 10))
+        titulo_guias.bind("<Button-1>", lambda _evento: self._alternar_painel_guias())
+        Quadro(miolo_guias, bg="#E7E8E9", height=1).pack(fill="x")
+        self._conteudo_guias = Quadro(miolo_guias, bg=CARTAO)
+        self._conteudo_guias.pack(fill="x", padx=12, pady=(6, 7))
+        self.painel_guias = PainelGuias(self._conteudo_guias, self)
+        self.painel_guias.pack(fill="x")
+        self._painel_guias_recolhido = False
+        self._borda_guias.pack_forget()
+
         cartao_log = self._cartao(
             moldura, "Registro", "cada etapa registrada com horário", expande=True
         )
+        self._borda_log = cartao_log.master.master
         caixa_log = Quadro(cartao_log, bg=CARTAO)
         caixa_log.pack(fill="both", expand=True)
         self.txt_log = CaixaTexto(
@@ -2033,6 +2971,9 @@ class AppGNRE:
         )
         self._item_lateral(conteudo, "Conta do portal Edocs", self._configurar_edocs)
         self._item_lateral(conteudo, "Histórico de guias", self._abrir_historico)
+        self._item_lateral(
+            conteudo, "Relatório mensal (online)", self._abrir_relatorio_online
+        )
         self._item_lateral(conteudo, "Abrir pasta dos PDFs", self._abrir_pasta_guias)
         self._item_lateral(
             conteudo, "Definir pasta dos PDFs", self._definir_pasta_guias
@@ -2219,6 +3160,95 @@ class AppGNRE:
                 "Histórico", f"Não foi possível abrir o histórico: {erro}"
             )
 
+    def _abrir_relatorio_online(self) -> None:
+        try:
+            janela = getattr(self, "_janela_relatorio_online", None)
+            if janela is not None and janela.winfo_exists():
+                janela.deiconify()
+                janela.lift()
+                janela.focus_force()
+                return
+            self._janela_relatorio_online = JanelaRelatorioOnline(self.root, self)
+        except Exception as erro:
+            messagebox.showerror(
+                "Relatório online",
+                f"Não foi possível abrir o relatório mensal online: {erro}",
+            )
+
+    def _relatorio_online_ao_abrir(self) -> None:
+        """Primeira abertura do dia manda o dia anterior; agenda a meia-noite."""
+        try:
+            dados = relatorio_online.carregar(DADOS_DIR)
+        except Exception:
+            dados = {}
+        if relatorio_online.configurado(dados):
+            if dados.get("ultimo_envio_dia") != date.today().isoformat():
+                self._sincronizar_relatorio_online(diario=True)
+        self._agendar_relatorio_meia_noite()
+
+    def _agendar_relatorio_meia_noite(self) -> None:
+        agora = datetime.now()
+        alvo = (agora + timedelta(days=1)).replace(
+            hour=0, minute=0, second=10, microsecond=0
+        )
+        atraso = max(1000, int((alvo - agora).total_seconds() * 1000))
+        self.root.after(atraso, self._relatorio_online_meia_noite)
+
+    def _relatorio_online_meia_noite(self) -> None:
+        self._sincronizar_relatorio_online(diario=True)
+        self._agendar_relatorio_meia_noite()
+
+    def _sincronizar_relatorio_online(
+        self, silencioso: bool = True, diario: bool = False
+    ) -> None:
+        """Envia em segundo plano as guias ainda não enviadas para o Drive.
+
+        No envio diário só saem as guias de dias anteriores; as de hoje
+        entram na virada do dia.
+        """
+        if self.config is None:
+            return
+        try:
+            dados = relatorio_online.carregar(DADOS_DIR)
+        except Exception:
+            return
+        if not relatorio_online.configurado(dados):
+            return
+
+        def tarefa() -> None:
+            try:
+                resumo = relatorio_online.sincronizar(
+                    DADOS_DIR,
+                    self.config.indice_guias,
+                    DADOS_DIR,
+                    somente_anteriores=diario,
+                )
+            except Exception as erro:
+                if not silencioso:
+                    self.fila.put(("log", f"Relatório online: {erro}"))
+                return
+            if resumo.get("erro"):
+                if not silencioso:
+                    self.fila.put(("log", f"Relatório online: {resumo['erro']}"))
+                return
+            if diario:
+                try:
+                    relatorio_online.marcar_envio_diario(DADOS_DIR)
+                except Exception:
+                    pass
+            if resumo.get("enviados"):
+                self.fila.put(
+                    (
+                        "log",
+                        f"Relatório online: {resumo['enviados']} guia(s) "
+                        "enviadas para a planilha.",
+                    )
+                )
+            elif not silencioso:
+                self.fila.put(("log", "Relatório online: nada novo para enviar."))
+
+        threading.Thread(target=tarefa, daemon=True).start()
+
     def _abrir_pasta_guias(self) -> None:
         try:
             pasta = self._pasta_guias()
@@ -2278,6 +3308,104 @@ class AppGNRE:
             os.startfile(str(DADOS_DIR))
         except OSError as erro:
             messagebox.showerror("Erro", f"Não foi possível abrir a pasta: {erro}")
+
+    def _mostrar_painel_guias(self) -> None:
+        if not self._borda_guias.winfo_ismapped():
+            self._borda_guias.pack(fill="x", pady=(0, 6), before=self._borda_log)
+        self._atualizar_resumo_guias()
+
+    def _painel_guias_atualizado(self) -> None:
+        if self.painel_guias.sem_guias():
+            self._borda_guias.pack_forget()
+            return
+        self._atualizar_resumo_guias()
+
+    def _alternar_painel_guias(self) -> None:
+        self._painel_guias_recolhido = not self._painel_guias_recolhido
+        if self._painel_guias_recolhido:
+            self._conteudo_guias.pack_forget()
+            self._btn_painel_guias.configure(text="Expandir")
+        else:
+            self._conteudo_guias.pack(fill="x", padx=12, pady=(6, 7))
+            self._btn_painel_guias.configure(text="Minimizar")
+        self._atualizar_resumo_guias()
+
+    def _atualizar_resumo_guias(self) -> None:
+        total = len(self.painel_guias.acompanhamentos)
+        prontas = sum(
+            1 for item in self.painel_guias.acompanhamentos.values() if item.pronta
+        )
+        if total and self._painel_guias_recolhido:
+            texto = f"{total} guia(s)"
+            if prontas:
+                texto += f" · {prontas} pronta(s)"
+        else:
+            texto = "o portal conclui e o PDF abre sozinho"
+        self._lbl_painel_guias.configure(text=texto)
+
+    def _notificar_guia(self, acompanhamento: Acompanhamento) -> None:
+        """Abinha que sobe do rodapé quando a guia fica pronta."""
+        antigo = getattr(self, "_aviso_guia", None)
+        if antigo is not None and antigo.winfo_exists():
+            antigo.destroy()
+        caixa = Quadro(self.root, bg=SUCESSO)
+        dentro = Quadro(caixa, bg="#FFFFFF")
+        dentro.pack(fill="both", expand=True, padx=1, pady=1)
+        texto = Quadro(dentro, bg="#FFFFFF")
+        texto.pack(side="left", padx=(12, 10), pady=8)
+        Rotulo(
+            texto,
+            text=f"Guia pronta — {acompanhamento.rotulo}",
+            bg="#FFFFFF",
+            fg=TEXTO,
+            font=(self.fonte, 9, "bold"),
+        ).pack(anchor="w")
+        Rotulo(
+            texto,
+            text="PDF salvo na pasta das guias e aberto na tela.",
+            bg="#FFFFFF",
+            fg=TEXTO_SUAVE,
+            font=(self.fonte, 8),
+        ).pack(anchor="w")
+        acoes = Quadro(dentro, bg="#FFFFFF")
+        acoes.pack(side="right", padx=8)
+        ttkb.Button(
+            acoes,
+            text="Abrir PDF",
+            bootstyle="secondary-outline",
+            command=lambda: self._abrir_pdf(acompanhamento.destino)
+            if acompanhamento.destino is not None
+            else None,
+        ).pack(side="left", padx=(0, 6), pady=8)
+        self._aviso_guia = caixa
+        caixa.place(relx=1.0, rely=1.0, anchor="se", x=-16, y=96)
+
+        def subir(passo: int = 0) -> None:
+            if not caixa.winfo_exists():
+                return
+            valores = (64, 44, 28, 16, 6, -4, -12)
+            caixa.place_configure(y=valores[passo])
+            if passo + 1 < len(valores):
+                caixa.after(30, lambda: subir(passo + 1))
+
+        def sair(passo: int = 0) -> None:
+            if not caixa.winfo_exists():
+                return
+            valores = (-12, 8, 32, 62, 96)
+            caixa.place_configure(y=valores[passo])
+            if passo + 1 < len(valores):
+                caixa.after(25, lambda: sair(passo + 1))
+            else:
+                caixa.destroy()
+
+        ttkb.Button(
+            acoes,
+            text="Fechar",
+            bootstyle="secondary-outline",
+            command=sair,
+        ).pack(side="left", pady=8)
+        caixa.after(120, subir)
+        caixa.after(9000, sair)
 
     # ------------------------------------------------------------------
     # atualização interna pelo GitHub
@@ -3469,6 +4597,97 @@ class AppGNRE:
         )
         thread.start()
 
+    @staticmethod
+    def _falha_por_certificado(resultado: ResultadoEmissao | None) -> bool:
+        """Só o 603 é do certificado; 404/403 são do portal e não trocam certificado."""
+        if resultado is None or resultado.sucesso or resultado.guia_divergente:
+            return False
+        if resultado.pdf_path or resultado.uf_indisponivel:
+            return False
+        texto = " ".join(resultado.mensagens)
+        return (
+            "(603" in texto
+            or "erro 603" in texto
+            or "guia emitida por outro certificado" in texto
+        )
+
+    def _emitir_guia_rotativo(
+        self,
+        caminho: str,
+        *,
+        ambiente: str,
+        emitir: bool,
+        uf: str | None,
+        vencimento: str | None,
+        pagamento: str | None,
+        certificado=None,
+        cliente=None,
+        ao_receber=None,
+    ) -> ResultadoEmissao:
+        """Emite e, se o portal recusar pelo certificado, percorre os demais guardados.
+
+        Cada troca envia um lote novo (o portal cria outro recibo); se o recibo
+        já tiver guia no outro certificado, a tentativa só consulta e imprime,
+        sem gerar guia em duplicidade.
+        """
+        registrar = lambda mensagem: self.fila.put(("log", mensagem))
+
+        def tentar(cert=None, cli=None) -> ResultadoEmissao:
+            return emitir_guia(
+                caminho,
+                config=self.config,
+                ambiente=ambiente,
+                emitir=emitir,
+                gerar_pdf=True,
+                consultar_regras=True,
+                uf_favorecida=uf,
+                data_vencimento=vencimento,
+                data_pagamento=pagamento,
+                aguardar_segundos=60,
+                log=registrar,
+                ao_receber=ao_receber,
+                cert=cert,
+                cliente=cli,
+            )
+
+        resultado = tentar(certificado, cliente)
+        if not self._falha_por_certificado(resultado):
+            return resultado
+        guardados = certificados_guardados(CONFIG_PATH)
+        if len(guardados) < 2:
+            return resultado
+        tentados = {
+            item["indice"] for item in guardados if item["ativo"]
+        }
+        for item in guardados:
+            if item["indice"] in tentados:
+                continue
+            tentados.add(item["indice"])
+            try:
+                novo = carregar_certificado(
+                    item["pfx_path"], senha_guardada(CONFIG_PATH, item["indice"])
+                )
+            except Exception as erro:
+                registrar(
+                    f"AVISO: certificado {item['nome']} indisponível para a troca ({erro})."
+                )
+                continue
+            registrar(
+                "O recibo pertence a outro certificado (603 — é do certificado, "
+                f"não do portal). Tentando o certificado {item['nome']} "
+                f"(CNPJ {novo.cnpj}). Se o recibo já tiver guia nesse certificado, "
+                "ela só é consultada e impressa, sem guia em duplicidade."
+            )
+            resultado = tentar(novo, None)
+            if not self._falha_por_certificado(resultado):
+                if resultado.sucesso:
+                    registrar(
+                        f"Emissão concluída com o certificado {item['nome']}. "
+                        "Defina-o como ativo em 'Certificado digital' para usá-lo primeiro."
+                    )
+                return resultado
+        return resultado
+
     def _executar(
         self,
         caminho: str,
@@ -3499,18 +4718,13 @@ class AppGNRE:
                     "do portal não carregou nesta execução. Nada foi enviado à GNRE."
                 )
             else:
-                resultado = emitir_guia(
+                resultado = self._emitir_guia_rotativo(
                     caminho,
-                    config=self.config,
                     ambiente=ambiente,
                     emitir=emitir,
-                    gerar_pdf=True,
-                    consultar_regras=True,
-                    uf_favorecida=uf,
-                    data_vencimento=vencimento,
-                    data_pagamento=pagamento,
-                    aguardar_segundos=60,
-                    log=lambda mensagem: self.fila.put(("log", mensagem)),
+                    uf=uf,
+                    vencimento=vencimento,
+                    pagamento=pagamento,
                     ao_receber=lambda recibo: self.fila.put(("recibo", recibo)),
                 )
         except Exception as erro:
@@ -3652,22 +4866,18 @@ class AppGNRE:
                     )
                     self.fila.put(("lote_etapa", (indice, total)))
                     try:
-                        resultado = emitir_guia(
+                        resultado = self._emitir_guia_rotativo(
                             caminho,
-                            config=self.config,
                             ambiente=ambiente,
                             emitir=True,
-                            gerar_pdf=True,
-                            consultar_regras=True,
-                            uf_favorecida=uf,
-                            data_vencimento=vencimento,
-                            data_pagamento=pagamento,
-                            log=lambda mensagem: self.fila.put(("log", mensagem)),
+                            uf=uf,
+                            vencimento=vencimento,
+                            pagamento=pagamento,
+                            certificado=certificado,
+                            cliente=cliente,
                             ao_receber=lambda recibo, i=indice: self.fila.put(
                                 ("recibo_lote", (i, total, recibo))
                             ),
-                            cert=certificado,
-                            cliente=cliente,
                         )
                         item["resultado"] = resultado
                         self._classificar_item(item, resultado)
@@ -4066,6 +5276,28 @@ class AppGNRE:
                 linhas.append(f"Linha digitável: {linha}")
         return "\n".join(linhas)
 
+    def _acompanhar_recibo(self, resultado: ResultadoEmissao) -> None:
+        """Coloca o recibo no painel de acompanhamento (ou reaproveita o existente)."""
+        recibo = resultado.numero_recibo or ""
+        try:
+            existente = Acompanhamento._por_recibo.get(recibo)
+            if existente is not None:
+                self._mostrar_painel_guias()
+                self.painel_guias.selecionar(recibo)
+                self._log(
+                    f"A guia do recibo {recibo} já está sendo acompanhada no painel."
+                )
+            else:
+                acompanhamento = Acompanhamento(self, resultado)
+                self.painel_guias.adicionar(acompanhamento)
+                self._mostrar_painel_guias()
+        except Exception as erro:
+            self._log(
+                f"AVISO: não consegui acompanhar a guia no painel ({erro}); "
+                "monitorando em segundo plano."
+            )
+            self._monitorar_recibo(resultado)
+
     def _finalizar(self, resultado: ResultadoEmissao) -> None:
         self.resultado = resultado
         self._log("")
@@ -4144,17 +5376,37 @@ class AppGNRE:
             and resultado.situacao
             and str(resultado.situacao.get("codigo") or "") in {"402", "403"}
         ):
+            codigo_rejeicao = str(resultado.situacao.get("codigo") or "")
             self.var_status.set(
-                f"Guia não emitida — rejeitada pelo portal (recibo {resultado.numero_recibo})."
+                f"Guia não emitida — portal/UF rejeitou (recibo {resultado.numero_recibo})."
             )
-            detalhe = list(resultado.mensagens) or ["O portal não emitiu a guia."]
+            detalhe = [
+                "Origem: PORTAL/UF — a guia foi rejeitada no processamento; "
+                "não é problema de certificado."
+            ]
+            detalhe += list(resultado.mensagens) or ["O portal não emitiu a guia."]
             detalhe.append(f"\nRecibo do lote: {resultado.numero_recibo}.")
-            detalhe.append(
-                "Esse recibo não gerou guia válida: não há guia para pagar nem para baixar. "
-                "Corrija o motivo acima e clique em 'Emitir guia' de novo — o app reenvia "
-                "o lote quando o recibo anterior não gerou guia."
+            if codigo_rejeicao == "403":
+                self._log(
+                    f">>> O portal rejeitou o lote (403, recibo {resultado.numero_recibo}). "
+                    "O painel Guias em acompanhamento segue o recibo por até 4 horas, "
+                    "reenviando o lote e entregando o PDF sozinho se o portal liberar."
+                )
+                self._acompanhar_recibo(resultado)
+                detalhe.append(
+                    "O app segue acompanhando esse recibo por até 4 horas: reenvia o "
+                    "lote e abre o PDF sozinho se o portal liberar a guia. Se o erro "
+                    "persistir, emita pelo site do GNRE ou peça a liberação do lote."
+                )
+            else:
+                detalhe.append(
+                    "Esse recibo não gerou guia válida: não há guia para pagar nem para "
+                    "baixar. Se os dados estiverem corretos, pode ser instabilidade do "
+                    "portal — tente de novo mais tarde."
+                )
+            messagebox.showerror(
+                "Guia não emitida — portal/UF rejeitou", "\n".join(detalhe)
             )
-            messagebox.showerror("Guia não emitida — rejeitada pelo portal", "\n".join(detalhe))
         elif (
             resultado.numero_recibo
             and resultado.situacao
@@ -4162,31 +5414,41 @@ class AppGNRE:
         ):
             recibo = resultado.numero_recibo
             self.var_status.set(
-                f"Lote recebido — recibo {recibo}. Acompanhe na janela da guia."
+                f"Lote recebido — recibo {recibo}. Acompanhe em Guias em acompanhamento."
             )
             self._log(
                 f">>> Lote recebido (recibo {recibo}) e ainda em processamento. "
-                "A janela da guia acompanha o portal e entrega o PDF sozinha; "
-                "você já pode emitir outra guia agora."
+                "O painel Guias em acompanhamento segue o portal e entrega o PDF "
+                "sozinho; você já pode emitir outra guia agora."
             )
-            try:
-                existente = JanelaGuia._por_recibo.get(recibo)
-                if existente is not None and existente.winfo_exists():
-                    existente.deiconify()
-                    existente.lift()
-                    existente.focus_force()
-                    self._log(
-                        f"A guia do recibo {recibo} já está sendo acompanhada "
-                        "na janela aberta."
-                    )
-                else:
-                    JanelaGuia(self.root, self, resultado)
-            except Exception as erro:
-                self._log(
-                    f"AVISO: não consegui abrir a janela da guia ({erro}); "
-                    "monitorando em segundo plano."
-                )
-                self._monitorar_recibo(resultado)
+            self._acompanhar_recibo(resultado)
+        elif (
+            resultado.numero_recibo
+            and resultado.situacao
+            and str(resultado.situacao.get("codigo") or "") == "404"
+        ):
+            recibo = resultado.numero_recibo
+            self.var_status.set(
+                f"Lote com erro no portal (recibo {recibo}). Tentando recuperar..."
+            )
+            self._log(
+                f">>> O portal manteve o recibo {recibo} com erro de processamento "
+                "(404 — é do portal, não do certificado). Nenhuma guia foi gerada "
+                "ainda; o painel Guias em acompanhamento segue consultando por até "
+                "4 horas e entrega o PDF sozinho se o portal liberar o lote."
+            )
+            self._acompanhar_recibo(resultado)
+            detalhe = list(resultado.mensagens) or [
+                "O portal não processou o lote (404)."
+            ]
+            detalhe.append(f"\nRecibo do lote: {recibo}.")
+            detalhe.append(
+                "Nenhuma guia foi gerada ainda. O app segue no painel Guias em "
+                "acompanhamento: reenvia o lote como novo envio e consulta por "
+                "até 4 horas, abrindo o PDF sozinho se a guia sair. Se o erro "
+                "persistir, peça a liberação desse lote ao portal GNRE."
+            )
+            messagebox.showwarning("GNRE — lote com erro no portal", "\n".join(detalhe))
         elif resultado.ambiente == "portal":
             self.var_status.set("O portal estadual não concluiu a emissão.")
             detalhe = list(resultado.mensagens) or ["Falha não detalhada no portal."]
@@ -4206,13 +5468,31 @@ class AppGNRE:
         else:
             self.var_status.set("Falha na emissão. Veja o andamento.")
             detalhe = list(resultado.mensagens) or ["Falha não detalhada."]
+            origem = resultado.falha_origem
+            rotulos = {
+                "portal": (
+                    "PORTAL GNRE — instabilidade ou erro de processamento do portal "
+                    "(não é o certificado)"
+                ),
+                "certificado": (
+                    "CERTIFICADO — recibo de outro certificado ou certificado sem "
+                    "habilitação"
+                ),
+                "dados": "DADOS DO CT-E/UF — confira os dados do CT-e e as regras da UF",
+            }
+            titulo = {
+                "portal": "Falha na GNRE — portal",
+                "certificado": "Falha na GNRE — certificado",
+                "dados": "Falha na GNRE — dados",
+            }.get(origem, "Falha na GNRE")
+            if origem in rotulos:
+                detalhe.insert(0, f"Origem: {rotulos[origem]}.\n")
             if resultado.numero_recibo:
                 detalhe.append(
                     f"O lote já foi recebido pelo portal (recibo {resultado.numero_recibo}). "
-                    "Clique de novo em 'Emitir guia' com o mesmo CT-e para "
-                    "consultar esse recibo antes de reenviar."
+                    "O app segue acompanhando o recibo no painel Guias em acompanhamento."
                 )
-            messagebox.showerror("Falha na GNRE", "\n".join(detalhe))
+            messagebox.showerror(titulo, "\n".join(detalhe))
 
         self.em_execucao = False
         self.btn_emitir.configure(state="normal")
@@ -4818,21 +6098,22 @@ class AppGNRE:
 
 
 class DialogoCertificado(Janela):
-    """Atualiza o PFX e grava a senha protegida pelo Windows (DPAPI)."""
+    """Certificados guardados (senha protegida pelo DPAPI) e o certificado ativo."""
+
+    COLUNAS = (
+        ("nome", "Certificado", 240, "w"),
+        ("cnpj", "CNPJ", 155, "w"),
+        ("validade", "Validade", 90, "center"),
+    )
 
     def __init__(self, master: tk.Tk, app: "AppGNRE"):
         super().__init__(master)
         self.app = app
-        self.title("Atualizar certificado digital")
+        self.title("Certificados digitais")
         self.resizable(False, False)
         self.transient(master)
         self.grab_set()
-
-        self.var_pfx = tk.StringVar(
-            value=str(app.config.caminho_pfx) if app.config else ""
-        )
-        self.var_senha = tk.StringVar()
-        self.var_mostrar = tk.BooleanVar(value=False)
+        self._itens: dict[str, dict] = {}
 
         self.configure(bg=CARTAO)
         Quadro(self, bg=ACENTO, height=3).pack(fill="x", side="top")
@@ -4841,76 +6122,66 @@ class DialogoCertificado(Janela):
 
         ttk.Label(
             moldura,
-            text="Atualizar certificado digital",
+            text="Certificados digitais",
             style="Secao.TLabel",
             font=(app.fonte, 13, "bold"),
         ).pack(anchor="w")
         ttk.Label(
             moldura,
-            text="Selecione o novo e-CNPJ (A1) e informe a senha.",
+            text=(
+                "Escolha o certificado que o app usa para emitir. As senhas ficam "
+                "guardadas e protegidas pelo Windows (DPAPI)."
+            ),
             style="Legenda.TLabel",
-        ).pack(anchor="w", pady=(2, 12))
+            wraplength=520,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 10))
 
-        ttk.Label(moldura, text="ARQUIVO .PFX / .P12", style="Legenda.TLabel").pack(
-            anchor="w"
-        )
-        frame_pfx = ttk.Frame(moldura)
-        frame_pfx.pack(fill="x", pady=(3, 0))
-        ttk.Entry(
-            frame_pfx, textvariable=self.var_pfx, width=62, style="Campo.TEntry"
-        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ttkb.Button(
-            frame_pfx,
-            text="Procurar",
-            bootstyle="secondary",
-            command=self._escolher,
-        ).pack(side="left")
-
-        ttk.Label(moldura, text="SENHA DO CERTIFICADO", style="Legenda.TLabel").pack(
-            anchor="w", pady=(12, 0)
-        )
-        frame_senha = ttk.Frame(moldura)
-        frame_senha.pack(fill="x", pady=(3, 0))
-        self.entrada_senha = ttk.Entry(
-            frame_senha,
-            textvariable=self.var_senha,
-            show="*",
-            width=32,
-            style="Campo.TEntry",
-        )
-        self.entrada_senha.pack(side="left")
-        ttkb.Checkbutton(
-            frame_senha,
-            text="Mostrar",
-            variable=self.var_mostrar,
-            bootstyle="primary",
-            command=self._alternar_senha,
-        ).pack(side="left", padx=(10, 0))
-
-        ttk.Label(
+        self.lista = ttk.Treeview(
             moldura,
-            text="A senha fica protegida pelo Windows (DPAPI), nunca em texto puro.",
-            style="Legenda.TLabel",
-        ).pack(anchor="w", pady=(10, 0))
+            columns=[coluna[0] for coluna in self.COLUNAS],
+            show="headings",
+            style="Chaves.Treeview",
+            selectmode="browse",
+            height=4,
+        )
+        for chave, titulo, largura, ancora in self.COLUNAS:
+            self.lista.heading(chave, text=titulo)
+            self.lista.column(chave, width=largura, anchor=ancora, stretch=False)
+        self.lista.pack(fill="x")
+        self.lista.bind("<Double-1>", lambda _evento: self._usar())
+        self.lista.bind("<Return>", lambda _evento: self._usar())
 
         botoes = ttk.Frame(moldura)
-        botoes.pack(fill="x", pady=(16, 0))
+        botoes.pack(fill="x", pady=(10, 0))
+        self.btn_usar = ttk.Button(
+            botoes,
+            text="Usar selecionado",
+            style="Acao.TButton",
+            command=self._usar,
+        )
+        self.btn_usar.pack(side="left")
         ttkb.Button(
             botoes,
-            text="Cancelar",
+            text="Definir senha",
+            bootstyle="secondary",
+            command=self._senha,
+        ).pack(side="left", padx=(8, 0))
+        ttkb.Button(
+            botoes,
+            text="Adicionar certificado...",
+            bootstyle="secondary",
+            command=self._adicionar,
+        ).pack(side="left", padx=(8, 0))
+        ttkb.Button(
+            botoes,
+            text="Fechar",
             bootstyle="secondary",
             command=self.destroy,
         ).pack(side="right")
-        ttk.Button(
-            botoes,
-            text="Validar e salvar",
-            style="Acao.TButton",
-            command=self._salvar,
-        ).pack(side="right", padx=(0, 8))
 
-        self.bind("<Return>", lambda _evento: self._salvar())
         self.bind("<Escape>", lambda _evento: self.destroy())
-        self.entrada_senha.focus_set()
+        self._carregar()
 
         self.update_idletasks()
         largura = self.winfo_width()
@@ -4919,10 +6190,93 @@ class DialogoCertificado(Janela):
         y = master.winfo_rooty() + max(0, (master.winfo_height() - altura) // 3)
         self.geometry(f"+{x}+{y}")
 
-    def _alternar_senha(self) -> None:
-        self.entrada_senha.configure(show="" if self.var_mostrar.get() else "*")
+    # ------------------------------------------------------------------
 
-    def _escolher(self) -> None:
+    def _carregar(self) -> None:
+        self.lista.delete(*self.lista.get_children())
+        self._itens = {}
+        for item in certificados_guardados(CONFIG_PATH):
+            cnpj = item["cnpj"]
+            if len(cnpj) == 14 and cnpj.isdigit():
+                cnpj = f"{cnpj[:2]}.{cnpj[2:5]}.{cnpj[5:8]}/{cnpj[8:12]}-{cnpj[12:]}"
+            validade = ""
+            try:
+                cert = carregar_certificado(
+                    item["pfx_path"], senha_guardada(CONFIG_PATH, item["indice"])
+                )
+                validade = f"{cert.validade:%d/%m/%Y}"
+                if not cnpj:
+                    cnpj = cert.cnpj
+            except Exception:
+                validade = "senha inválida"
+            rotulo = ("● " if item["ativo"] else "   ") + item["nome"]
+            iid = self.lista.insert("", "end", values=(rotulo, cnpj or "-", validade))
+            self._itens[iid] = item
+            if item["ativo"]:
+                self.lista.selection_set(iid)
+                self.lista.focus(iid)
+        self.btn_usar.configure(state="normal" if self._itens else "disabled")
+
+    def _selecionado(self) -> dict | None:
+        selecao = self.lista.selection()
+        return self._itens.get(selecao[0]) if selecao else None
+
+    def _usar(self) -> None:
+        item = self._selecionado()
+        if item is None:
+            messagebox.showwarning(
+                "Aviso", "Selecione um certificado na lista.", parent=self
+            )
+            return
+        if item["ativo"]:
+            self.destroy()
+            return
+        try:
+            usar_certificado(CONFIG_PATH, item["indice"])
+        except Exception as erro:
+            messagebox.showerror("Erro ao trocar", str(erro), parent=self)
+            return
+        self.app._log(f"Certificado ativo: {item['nome']}")
+        self.destroy()
+        self.app._carregar_contexto()
+
+    def _senha(self) -> None:
+        item = self._selecionado()
+        if item is None:
+            messagebox.showwarning(
+                "Aviso", "Selecione um certificado na lista.", parent=self
+            )
+            return
+        senha = self._pedir_senha(
+            "Senha do certificado", f"Informe a senha de {item['nome']}."
+        )
+        if senha is None:
+            return
+        try:
+            cert = carregar_certificado(item["pfx_path"], senha)
+        except Exception as erro:
+            messagebox.showerror("Certificado inválido", str(erro), parent=self)
+            return
+        try:
+            salvar_certificado_config(
+                CONFIG_PATH,
+                item["pfx_path"],
+                senha,
+                cnpj=cert.cnpj,
+                razao=cert.razao_social,
+                ativar=item["ativo"],
+            )
+        except Exception as erro:
+            messagebox.showerror("Erro ao salvar", str(erro), parent=self)
+            return
+        self.app._log(
+            f"Senha do certificado guardada: {cert.razao_social} | CNPJ {cert.cnpj}"
+        )
+        if item["ativo"]:
+            self.app._carregar_contexto()
+        self._carregar()
+
+    def _adicionar(self) -> None:
         arquivo = filedialog.askopenfilename(
             parent=self,
             title="Selecionar certificado e-CNPJ",
@@ -4932,37 +6286,25 @@ class DialogoCertificado(Janela):
                 ("Todos os arquivos", "*.*"),
             ],
         )
-        if arquivo:
-            self.app._lembrar_pasta("pasta_pfx", arquivo)
-            self.var_pfx.set(arquivo)
-
-    def _salvar(self) -> None:
-        caminho = self.var_pfx.get().strip().strip('"')
-        senha = self.var_senha.get()
-        if not caminho or not Path(caminho).exists():
-            messagebox.showwarning(
-                "Aviso", "Selecione um arquivo .pfx/.p12 válido.", parent=self
-            )
+        if not arquivo:
             return
-        if not senha:
-            messagebox.showwarning(
-                "Aviso", "Informe a senha do certificado.", parent=self
-            )
-            self.entrada_senha.focus_set()
+        self.app._lembrar_pasta("pasta_pfx", arquivo)
+        senha = self._pedir_senha(
+            "Adicionar certificado", f"Informe a senha de {Path(arquivo).name}."
+        )
+        if senha is None:
             return
-
         try:
-            cert = carregar_certificado(caminho, senha)
+            cert = carregar_certificado(arquivo, senha)
         except Exception as erro:
             messagebox.showerror("Certificado inválido", str(erro), parent=self)
             return
 
-        origem = Path(caminho).resolve()
+        origem = Path(arquivo).resolve()
         destino = (DADOS_DIR / origem.name).resolve()
         if origem != destino:
             try:
                 shutil.copy2(origem, destino)
-                caminho = str(destino)
             except OSError as erro:
                 messagebox.showerror(
                     "Erro ao copiar",
@@ -4970,27 +6312,92 @@ class DialogoCertificado(Janela):
                     parent=self,
                 )
                 return
+            caminho = str(destino)
+        else:
+            caminho = str(origem)
 
         try:
-            salvar_certificado_config(CONFIG_PATH, caminho, senha)
+            salvar_certificado_config(
+                CONFIG_PATH,
+                caminho,
+                senha,
+                cnpj=cert.cnpj,
+                razao=cert.razao_social,
+                ativar=True,
+            )
         except Exception as erro:
             messagebox.showerror("Erro ao salvar", str(erro), parent=self)
             return
 
-        self.destroy()
-        self.app._carregar_contexto()
         self.app._log(
-            f"Certificado atualizado: {cert.razao_social} | CNPJ {cert.cnpj} | "
+            f"Certificado guardado e ativo: {cert.razao_social} | CNPJ {cert.cnpj} | "
             f"válido até {cert.validade:%d/%m/%Y}"
         )
-        detalhe = (
-            "Certificado salvo com sucesso.\n\n"
-            f"{cert.razao_social}\nCNPJ {cert.cnpj}\n"
-            f"Válido até {cert.validade:%d/%m/%Y}"
+        self.app._carregar_contexto()
+        self._carregar()
+
+    def _pedir_senha(self, titulo: str, mensagem: str) -> str | None:
+        caixa = tk.Toplevel(self)
+        caixa.title(titulo)
+        caixa.configure(bg=CARTAO)
+        caixa.resizable(False, False)
+        caixa.transient(self)
+        caixa.grab_set()
+
+        moldura = ttk.Frame(caixa, padding=16)
+        moldura.pack(fill="both", expand=True)
+        ttk.Label(
+            moldura,
+            text=mensagem,
+            style="Legenda.TLabel",
+            wraplength=360,
+            justify="left",
+        ).pack(anchor="w")
+
+        var_senha = tk.StringVar()
+        var_mostrar = tk.BooleanVar(value=False)
+        frame = ttk.Frame(moldura)
+        frame.pack(fill="x", pady=(8, 0))
+        entrada = ttk.Entry(
+            frame, textvariable=var_senha, show="*", width=30, style="Campo.TEntry"
         )
-        if cert.avisos:
-            detalhe += "\n\nATENÇÃO:\n" + "\n".join(cert.avisos)
-        messagebox.showinfo("Certificado atualizado", detalhe, parent=self.app.root)
+        entrada.pack(side="left")
+        ttkb.Checkbutton(
+            frame,
+            text="Mostrar",
+            variable=var_mostrar,
+            bootstyle="primary",
+            command=lambda: entrada.configure(show="" if var_mostrar.get() else "*"),
+        ).pack(side="left", padx=(8, 0))
+
+        resposta: dict[str, str | None] = {"senha": None}
+
+        def confirmar(_evento=None) -> None:
+            resposta["senha"] = var_senha.get()
+            caixa.destroy()
+
+        def cancelar(_evento=None) -> None:
+            caixa.destroy()
+
+        botoes = ttk.Frame(moldura)
+        botoes.pack(fill="x", pady=(12, 0))
+        ttkb.Button(
+            botoes, text="Cancelar", bootstyle="secondary", command=cancelar
+        ).pack(side="right")
+        ttk.Button(
+            botoes, text="Confirmar", style="Acao.TButton", command=confirmar
+        ).pack(side="right", padx=(0, 8))
+        caixa.bind("<Return>", confirmar)
+        caixa.bind("<Escape>", cancelar)
+
+        entrada.focus_set()
+        caixa.update_idletasks()
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - caixa.winfo_width()) // 2)
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - caixa.winfo_height()) // 3)
+        caixa.geometry(f"+{x}+{y}")
+        self.wait_window(caixa)
+        senha = (resposta["senha"] or "").strip()
+        return senha or None
 
 
 class DialogoEdocs(Janela):

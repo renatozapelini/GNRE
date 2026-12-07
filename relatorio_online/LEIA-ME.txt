@@ -1,0 +1,61 @@
+RELATÓRIO MENSAL ONLINE — CONFIGURAÇÃO (uma vez só)
+
+O que é: cada computador envia para a sua planilha no Google Drive apenas
+data, UF, CT-e, valor da guia, valor da mercadoria, valor do CT-e, ambiente
+e o nome do computador. A planilha é criada sozinha, com o nome Guias-AAAA
+(ex.: Guias-2026), e tem uma ABA POR MÊS no formato MM-AAAA (ex.: 12-2026)
+— não nasce uma planilha por máquina nem por dia. Quando vira o ano, o
+script cria a planilha do ano seguinte (Guias-2027) sozinho. O relatório
+mensal geral sai pelo app, em SISTEMA > Relatório mensal (online). O
+relatório local continua igual. Nada de certificado, senha, recibo ou linha
+digitável sai da máquina.
+
+Os valores da mercadoria e do CT-e ficam guardados no índice da emissão
+(guias_emitidas.json e portal/emitidas.json). Só as guias antigas, sem esses
+campos, são completadas lendo o XML do próprio CT-e na hora do envio.
+
+COMO O ENVIO FUNCIONA
+- Automático uma vez por dia: na primeira vez que o app abre no dia (de
+  manhã) ou à meia-noite, se o app estiver aberto. Só sobem as guias de dias
+  anteriores; as de hoje entram na virada do dia seguinte.
+- O que faltou (sem internet, app fechado) fica guardado e sobe no próximo
+  envio diário ou em "Enviar pendentes agora".
+- "Enviar pendentes agora" manda tudo o que falta, inclusive as de hoje.
+
+CONFIGURAR NO PRIMEIRO COMPUTADOR (uma vez)
+1) Abra https://script.google.com e clique em "Novo projeto".
+2) Apague o conteúdo e cole todo o arquivo Code.gs (esta pasta).
+3) Na primeira linha do código, troque TROQUE-ESTE-TOKEN por uma senha
+   comprida e difícil, por exemplo:  gnre-7f3k9x-2026-relatorio
+   (use a mesma em todos os computadores).
+4) No menu de funções escolha "autorizar" e clique em Executar; aceite as
+   permissões. Isso cria a planilha e libera o acesso. Rode só uma vez.
+5) Clique em Implantar > Nova implantação > tipo "Aplicativo da web".
+   - Executar como: Eu
+   - Quem pode acessar: Qualquer pessoa
+   - Implantar
+6) Copie a URL que termina em /exec.
+7) No app, abra SISTEMA > Relatório mensal (online), cole a URL e o token,
+   confira o nome do computador e marque "Enviar as guias automaticamente".
+   Clique em "Salvar e testar".
+
+LEVAR PARA OS OUTROS COMPUTADORES (sem digitar de novo)
+7) No primeiro computador, clique em "Exportar configuração" e salve o
+   arquivo relatorio_online_config.json (pode ir por pendrive ou pasta
+   compartilhada). O arquivo leva URL e token; NÃO leva o nome do computador.
+8) Em cada outro computador, abra o app > Relatório mensal (online) >
+   "Importar configuração" e escolha o arquivo. Ele preenche URL e token,
+   ativa, testa a conexão e já envia o que essa máquina tiver de guias.
+   Confira se o nome em "Computador" é diferente nas 4 máquinas
+   (ex.: Escritorio, Estoque, Expedicao, Financeiro) e salve.
+
+A planilha Guias-AAAA fica privada no seu Drive (uma por ano). O botão
+"Abrir planilha" no app mostra o endereço.
+
+Se você alterar o Code.gs depois, refaça "Implantar > Gerenciar implantações >
+Editar > Versão: Nova versão" para valer a mudança.
+
+RELATÓRIO MENSAL
+Escolha o mês e clique em "Baixar relatório mensal". O app busca as guias de
+todas as máquinas na planilha e salva em Excel ou PDF, com resumo por UF e
+total. A caixa "Incluir homologação" fica desmarcada por padrão (só produção).

@@ -38,3 +38,11 @@ venv/
 # Ferramentas locais
 .qoder/
 .env
+
+# Artefatos de teste e builds locais (podem conter token/config)
+testes/
+dist_new/
+instaladorbuild/
+instaladordist/
+build_onedir/
+build_onefile/

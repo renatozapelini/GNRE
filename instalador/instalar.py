@@ -11,9 +11,9 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
-VERSAO = "3.3.9"
+VERSAO = "3.4.0"
 ATALHO = "Emissor de Guias"
 ATALHOS_ANTIGOS = ("Emissor GNRE",)
 PASTA_PROGRAMA = "GNRE"
@@ -211,6 +211,21 @@ def pasta_app_embutida() -> Path:
     return pasta
 
 
+def pasta_guias_atual() -> Path:
+    """Pasta dos PDFs já configurada; sem config, a pasta da configuração."""
+    config = pasta_config() / "config.json"
+    if config.exists():
+        try:
+            bruto = json.loads(config.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            bruto = {}
+        valor = str(bruto.get("pasta_guias") or "").strip()
+        if valor:
+            pasta = Path(valor)
+            return pasta if pasta.is_absolute() else pasta_config() / pasta
+    return pasta_config() / "guias"
+
+
 def certificado_disponivel() -> Path | None:
     pastas = (
         [Path(sys.executable).parent, raiz_recursos()]
@@ -294,7 +309,9 @@ def _copiar_programa(origem: Path, destino: Path, limite: float = 90.0) -> None:
             time.sleep(1.5)
 
 
-def instalar(com_certificado: bool, registrar=print) -> dict:
+def instalar(
+    com_certificado: bool, registrar=print, pasta_guias: Path | None = None
+) -> dict:
     programa = pasta_programa()
     programa.mkdir(parents=True, exist_ok=True)
     origem_app = pasta_app_embutida()
@@ -325,6 +342,22 @@ def instalar(com_certificado: bool, registrar=print) -> dict:
         registrar(f"Configuração criada: {config}")
     else:
         registrar(f"Configuração preservada: {config}")
+    if pasta_guias is not None:
+        destino_pdf = Path(pasta_guias).expanduser()
+        try:
+            destino_pdf.mkdir(parents=True, exist_ok=True)
+        except OSError as erro:
+            raise RuntimeError(
+                f"Não foi possível criar a pasta dos PDFs.\n\n"
+                f"Pasta: {destino_pdf}\n\n{erro}"
+            ) from erro
+        bruto = json.loads(config.read_text(encoding="utf-8"))
+        bruto["pasta_guias"] = str(destino_pdf)
+        config.write_text(
+            json.dumps(bruto, ensure_ascii=False, indent=4) + "\n",
+            encoding="utf-8",
+        )
+        registrar(f"PDFs das guias serão salvos em: {destino_pdf}")
     (dados / "LEIA-ME.txt").write_text(LEIA_ME, encoding="utf-8")
 
     pfx = certificado_disponivel()
@@ -389,6 +422,8 @@ class Instalador:
         self.instalando = False
         self.registro_iniciado = False
         self.pfx = certificado_disponivel()
+        self.pasta_personalizada = False
+        self.var_pasta = tk.StringVar(value=str(pasta_guias_atual()))
 
         root.title(f"Instalar {ATALHO}")
         root.configure(bg=FUNDO)
@@ -442,7 +477,7 @@ class Instalador:
         ).pack(anchor="w")
         tk.Label(
             texto,
-            text=f"Emissor de Guias {VERSAO} · Instalador 1.4 · TRANSREIS",
+            text=f"Emissor de Guias {VERSAO} · Instalador 1.5 · TRANSREIS",
             bg=CARTAO,
             fg=SUAVE,
             font=("Segoe UI", 9),
@@ -477,6 +512,51 @@ class Instalador:
         self._linha(dentro, "Programa", str(pasta_programa() / "GNRE.exe"))
         self._linha(dentro, "Configuração", str(pasta_config()))
         self._linha(dentro, "Atalho", f"Área de Trabalho · {ATALHO}")
+
+        pasta = tk.Frame(dentro, bg=CARTAO)
+        pasta.pack(fill="x", pady=4)
+        tk.Label(
+            pasta,
+            text="PDFs das guias",
+            bg=CARTAO,
+            fg=SUAVE,
+            font=("Segoe UI", 8, "bold"),
+            width=13,
+            anchor="w",
+        ).pack(side="left")
+        tk.Label(
+            pasta,
+            textvariable=self.var_pasta,
+            bg=CARTAO,
+            fg=TEXTO,
+            font=("Segoe UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=360,
+        ).pack(side="left", fill="x", expand=True)
+        tk.Button(
+            pasta,
+            text="Alterar",
+            command=self._escolher_pasta,
+            bg="#FFFFFF",
+            fg=TEXTO,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=BORDA,
+            padx=10,
+            pady=2,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(side="right", padx=(6, 0))
+        tk.Label(
+            dentro,
+            text="Só o PDF final é salvo nessa pasta; lotes e retornos ficam na configuração.",
+            bg=CARTAO,
+            fg=SUAVE,
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).pack(anchor="w", pady=(0, 4))
 
         self.var_cert = tk.BooleanVar(value=self.pfx is not None)
         if self.pfx is not None:
@@ -574,15 +654,22 @@ class Instalador:
         for botao in (self.btn_instalar, self.btn_fechar):
             botao.configure(state="disabled")
         self.lbl_status.configure(text="Instalando...", fg=SUAVE)
+        pasta_pdf = self.var_pasta.get().strip() if self.pasta_personalizada else None
         threading.Thread(
             target=self._instalar_em_segundo_plano,
-            args=(bool(self.var_cert.get()),),
+            args=(bool(self.var_cert.get()), pasta_pdf),
             daemon=True,
         ).start()
 
-    def _instalar_em_segundo_plano(self, com_certificado: bool) -> None:
+    def _instalar_em_segundo_plano(
+        self, com_certificado: bool, pasta_pdf: str | None
+    ) -> None:
         try:
-            resultado = instalar(com_certificado, lambda m: self.fila.put(("log", m)))
+            resultado = instalar(
+                com_certificado,
+                lambda m: self.fila.put(("log", m)),
+                Path(pasta_pdf) if pasta_pdf else None,
+            )
             self.fila.put(("ok", resultado))
         except Exception as erro:
             self.fila.put(("erro", erro))
@@ -637,6 +724,19 @@ class Instalador:
         self.btn_fechar.configure(state="normal")
         self._registrar(f"ERRO: {erro}")
         messagebox.showerror("Falha na instalação", str(erro), parent=self.root)
+
+    def _escolher_pasta(self) -> None:
+        atual = Path(self.var_pasta.get())
+        escolhida = filedialog.askdirectory(
+            parent=self.root,
+            title="Pasta onde salvar o PDF das guias",
+            initialdir=str(atual if atual.exists() else atual.parent),
+            mustexist=False,
+        )
+        if not escolhida:
+            return
+        self.var_pasta.set(escolhida)
+        self.pasta_personalizada = True
 
     def _abrir_config(self) -> None:
         try:
