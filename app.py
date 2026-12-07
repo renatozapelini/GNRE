@@ -37,8 +37,10 @@ from gnre_api import (
     ResultadoEmissao,
     baixar_pdf_recibo,
     carregar_config,
+    conferir_guias,
     detalhes_do_recibo,
     emitir_guia,
+    guias_pagaveis,
     numero_do_documento,
     resolver_contribuinte,
     salvar_certificado_config,
@@ -151,7 +153,7 @@ PERIGO = "#B3261E"
 
 # Campos de caminho do config.json; todos ficam relativos à pasta ConfGNRE.
 CAMPOS_ARQUIVO = {
-    "pfx_path": "ESKIMO.pfx",
+    "pfx_path": "TRANSREIS.pfx",
     "pasta_saida": "guias",
     "arquivo_regras": "regras_uf.json",
     "cache_config": "cache",
@@ -293,6 +295,319 @@ def _tema_erp(estilo: "ttkb.Style") -> None:
     estilo.theme_use("erp")
 
 
+class JanelaGuia(Janela):
+    """Janela flutuante que acompanha uma guia até o portal concluir."""
+
+    _total = 0
+    _por_recibo: dict[str, "JanelaGuia"] = {}
+
+    def __init__(self, master: tk.Tk, app: "AppGNRE", resultado: ResultadoEmissao):
+        super().__init__(master)
+        self.app = app
+        self.resultado = resultado
+        self.recibo = resultado.numero_recibo or ""
+        self.ambiente = resultado.ambiente
+        self.ativo = True
+        self.pronta = False
+        self.destino: Path | None = None
+        self.inicio = time.monotonic()
+        self.fila: queue.Queue = queue.Queue()
+        self.rotulo = self._rotulo_cte()
+        self.title(f"Guia GNRE — {self.rotulo}")
+        self.resizable(False, False)
+        self.configure(bg=CARTAO)
+        self.transient(master)
+        self.protocol("WM_DELETE_WINDOW", self._fechar)
+        self._montar()
+        self._posicionar(master)
+        self.after(300, self._processar)
+        self.after(1000, self._relogio)
+        if self.recibo:
+            JanelaGuia._por_recibo[self.recibo] = self
+        threading.Thread(target=self._trabalhar, daemon=True).start()
+
+    def destroy(self) -> None:
+        self.ativo = False
+        if JanelaGuia._por_recibo.get(self.recibo) is self:
+            JanelaGuia._por_recibo.pop(self.recibo, None)
+        super().destroy()
+
+    def _rotulo_cte(self) -> str:
+        if self.resultado.dados is not None:
+            numero = numero_do_documento(self.resultado.dados.numero or "")
+            if numero:
+                return f"CT-e {numero}"
+        if self.recibo:
+            return f"recibo {self.recibo}"
+        return "GNRE"
+
+    def _montar(self) -> None:
+        Quadro(self, bg=ACENTO, height=3).pack(fill="x", side="top")
+        moldura = ttk.Frame(self, padding=14)
+        moldura.pack(fill="both", expand=True)
+
+        ttk.Label(
+            moldura,
+            text=f"Guia GNRE — {self.rotulo}",
+            style="Secao.TLabel",
+            font=(self.app.fonte, 11, "bold"),
+        ).pack(anchor="w")
+        ttk.Label(
+            moldura,
+            text=(
+                f"Recibo {self.recibo} · "
+                f"{'produção' if self.ambiente == '1' else 'homologação'}"
+            ),
+            style="Legenda.TLabel",
+        ).pack(anchor="w", pady=(2, 8))
+
+        self.lbl_status = ttk.Label(
+            moldura,
+            text="Lote recebido. Consultando o portal...",
+            style="Valor.TLabel",
+            wraplength=380,
+            justify="left",
+        )
+        self.lbl_status.pack(anchor="w")
+
+        self.lbl_tempo = ttk.Label(
+            moldura, text="Consultando há 00:00", style="Legenda.TLabel"
+        )
+        self.lbl_tempo.pack(anchor="w", pady=(6, 10))
+
+        botoes = ttk.Frame(moldura)
+        botoes.pack(fill="x")
+        self.btn_pdf = ttk.Button(
+            botoes,
+            text="Abrir PDF",
+            style="Acao.TButton",
+            state="disabled",
+            command=self._abrir,
+        )
+        self.btn_pdf.pack(side="right")
+        self.btn_fechar = ttkb.Button(
+            botoes, text="Fechar", bootstyle="secondary", command=self._fechar
+        )
+        self.btn_fechar.pack(side="right", padx=(0, 8))
+        self.btn_parar = ttkb.Button(
+            botoes,
+            text="Parar",
+            bootstyle="secondary-outline",
+            command=self._parar,
+        )
+        self.btn_parar.pack(side="left")
+
+    def _posicionar(self, master: tk.Tk) -> None:
+        JanelaGuia._total += 1
+        deslocamento = ((JanelaGuia._total - 1) % 8) * 28
+        self.update_idletasks()
+        x = master.winfo_rootx() + master.winfo_width() - self.winfo_reqwidth() - 24
+        y = master.winfo_rooty() + 60 + deslocamento
+        self.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+
+    def _relogio(self) -> None:
+        if not self.winfo_exists():
+            return
+        if self.pronta:
+            return
+        decorrido = int(time.monotonic() - self.inicio)
+        self.lbl_tempo.configure(
+            text=f"Consultando há {decorrido // 60:02d}:{decorrido % 60:02d}"
+        )
+        if self.ativo:
+            self.after(1000, self._relogio)
+
+    def _processar(self) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            while True:
+                tipo, dado = self.fila.get_nowait()
+                if tipo == "aviso":
+                    self.lbl_status.configure(text=dado)
+                    self.app._log(dado)
+                elif tipo == "situacao":
+                    codigo, descricao = dado
+                    texto = f"Portal: {codigo or 'processando'}"
+                    if descricao:
+                        texto += f" — {descricao}"
+                    self.lbl_status.configure(text=texto)
+                elif tipo == "pdf":
+                    self._entregar()
+                elif tipo == "erro":
+                    self.lbl_status.configure(text=dado, foreground=PERIGO)
+                    self.lbl_tempo.configure(text="Monitoramento encerrado.")
+                    self.btn_parar.configure(state="disabled")
+                    self.app._log(f"ERRO: {dado}")
+                    self.bell()
+        except queue.Empty:
+            pass
+        self.after(300, self._processar)
+
+    def _entregar(self) -> None:
+        self.pronta = True
+        self.ativo = False
+        destino = self.app._entregar_pdf(self.resultado)
+        if destino is None:
+            self.lbl_status.configure(
+                text="Guia baixada, mas não consegui salvar o PDF na pasta das guias.",
+                foreground=PERIGO,
+            )
+            self.lbl_tempo.configure(text="Guia indisponível para entrega.")
+            self.app._log(
+                "ERRO: a guia foi baixada, mas não consegui salvar o PDF na pasta "
+                "das guias."
+            )
+            return
+        self.destino = destino
+        self.lbl_status.configure(text=f"Guia pronta: {destino.name}")
+        self.lbl_tempo.configure(text="Guia entregue e aberta.")
+        self.btn_parar.configure(state="disabled")
+        self.btn_pdf.configure(state="normal")
+        self.app.var_status.set(f"Guia pronta para pagamento: {destino.name}")
+        self.app._abrir_pdf(destino)
+        if self.resultado.pdf_local and self.recibo:
+            self.app._retomar_pdf(self.resultado, silencioso=True)
+        self.bell()
+
+    def _abrir(self) -> None:
+        if self.destino is not None:
+            self.app._abrir_pdf(self.destino)
+
+    def _parar(self) -> None:
+        if self.pronta:
+            return
+        self.ativo = False
+        self.btn_parar.configure(state="disabled")
+        self.lbl_tempo.configure(text="Monitoramento interrompido.")
+        self.lbl_status.configure(
+            text="A guia continua no portal. Emita o mesmo CT-e de novo para "
+            "buscar o PDF quando o portal concluir.",
+            foreground=PERIGO,
+        )
+
+    def _fechar(self) -> None:
+        if not self.pronta and self.ativo and not messagebox.askyesno(
+            "Fechar guia",
+            "Fechar esta janela e parar de acompanhar?\n"
+            "A guia continua no portal e pode ser buscada emitindo o mesmo CT-e de novo.",
+            parent=self,
+        ):
+            return
+        self.ativo = False
+        self.destroy()
+
+    def _trabalhar(self) -> None:
+        resumo = self.resultado.resumo_lote or {}
+        esperado = {
+            "valor_esperado": resumo.get("valor"),
+            "uf_esperada": resumo.get("uf_favorecida")
+            or (self.resultado.dados.uf_favorecida if self.resultado.dados else None),
+            "cnpj_esperado": resumo.get("cnpj"),
+            "chave_esperada": self.resultado.dados.chave if self.resultado.dados else None,
+        }
+        esperado = {chave: valor for chave, valor in esperado.items() if valor}
+        municipio = (
+            self.resultado.dados.emitente.municipio_nome
+            if self.resultado.dados and self.resultado.dados.emitente
+            else ""
+        )
+        limite = time.monotonic() + 4 * 3600
+        intervalo = 20
+        if self.app.config is None:
+            self.fila.put(
+                ("erro", "Configuração indisponível; não consigo consultar o portal.")
+            )
+            return
+        while self.ativo and time.monotonic() < limite:
+            for _ in range(intervalo):
+                if not self.ativo:
+                    return
+                time.sleep(1)
+            if not self.ativo:
+                return
+            config = self.app.config
+            try:
+                recuperacao = baixar_pdf_recibo(
+                    self.recibo,
+                    config=config,
+                    ambiente=self.ambiente,
+                    municipio_nome=municipio,
+                    gerar_local=True,
+                )
+            except Exception as erro:
+                self.fila.put(
+                    ("aviso", f"O portal não respondeu ({erro}); tentando de novo.")
+                )
+                continue
+            situacao = recuperacao.situacao or {}
+            codigo = str(situacao.get("codigo") or "")
+            descricao = situacao.get("descricao") or ""
+            self.fila.put(("situacao", (codigo, descricao)))
+            if recuperacao.pdf_path:
+                divergencias = conferir_guias(
+                    guias_pagaveis(recuperacao.guias), **esperado
+                )
+                if divergencias:
+                    self.ativo = False
+                    self.fila.put(
+                        (
+                            "erro",
+                            "A guia do recibo "
+                            + self.recibo
+                            + " não confere com o CT-e; nenhum PDF foi entregue.\n- "
+                            + "\n- ".join(divergencias),
+                        )
+                    )
+                    return
+                self.resultado.situacao = recuperacao.situacao
+                self.resultado.guias = recuperacao.guias
+                self.resultado.pdf_path = recuperacao.pdf_path
+                self.ativo = False
+                self.fila.put(("pdf", recuperacao.pdf_path))
+                return
+            if codigo in {"402", "403"} and not guias_pagaveis(recuperacao.guias):
+                self.ativo = False
+                self.fila.put(
+                    (
+                        "erro",
+                        f"O portal concluiu o recibo {self.recibo} sem emitir guia "
+                        f"({codigo}: {descricao}). Não há guia para pagar; corrija "
+                        "o motivo e emita de novo.",
+                    )
+                )
+                return
+            if codigo == "404":
+                self.ativo = False
+                self.fila.put(
+                    (
+                        "erro",
+                        f"O portal descartou o lote do recibo {self.recibo} "
+                        f"(404: {descricao}). Emita de novo para reenviar; nada foi "
+                        "pago nem emitido.",
+                    )
+                )
+                return
+            if codigo == "603":
+                self.fila.put(
+                    (
+                        "aviso",
+                        "O recibo pertence ao certificado que o criou. Use o mesmo "
+                        "certificado da emissão para buscar a guia.",
+                    )
+                )
+            intervalo = 60
+        if self.ativo:
+            self.ativo = False
+            self.fila.put(
+                (
+                    "erro",
+                    "O portal não concluiu em 4 horas. Emita o mesmo CT-e de novo "
+                    "mais tarde para buscar a guia; nada foi reenviado.",
+                )
+            )
+
+
 class AppGNRE:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -308,6 +623,7 @@ class AppGNRE:
         self.em_execucao = False
         self.fila: queue.Queue = queue.Queue()
         self._pdf_retry_id = 0
+        self._monitor_recibo = ""
         self._lote_info: tuple[int, int] | None = None
         self._lateral_aberta = False
         try:
@@ -1007,7 +1323,10 @@ class AppGNRE:
             conteudo, "Certificado digital", self._atualizar_certificado
         )
         self._item_lateral(conteudo, "Conta do portal Edocs", self._configurar_edocs)
-        self._item_lateral(conteudo, "Pasta das guias", self._abrir_pasta_guias)
+        self._item_lateral(conteudo, "Abrir pasta dos PDFs", self._abrir_pasta_guias)
+        self._item_lateral(
+            conteudo, "Definir pasta dos PDFs", self._definir_pasta_guias
+        )
         self._item_lateral(conteudo, "Pasta de configuração", self._abrir_pasta_config)
         self._item_lateral(conteudo, "Verificar atualização", self._verificar_atualizacao)
         self.item_portal_visivel = self._item_lateral(
@@ -1176,14 +1495,57 @@ class AppGNRE:
         )
 
     def _abrir_pasta_guias(self) -> None:
-        pasta = Path(self.config.pasta_saida) if self.config else DADOS_DIR / "guias"
-        if not pasta.is_absolute():
-            pasta = DADOS_DIR / pasta
         try:
-            pasta.mkdir(parents=True, exist_ok=True)
+            pasta = self._pasta_guias()
             os.startfile(str(pasta))
         except OSError as erro:
             messagebox.showerror("Erro", f"Não foi possível abrir a pasta: {erro}")
+
+    def _definir_pasta_guias(self) -> None:
+        atual = self._pasta_guias()
+        escolhida = filedialog.askdirectory(
+            parent=self.root,
+            title="Pasta onde os PDFs das guias serão salvos",
+            initialdir=str(atual),
+            mustexist=True,
+        )
+        if not escolhida:
+            return
+        destino = Path(escolhida).resolve()
+        try:
+            destino.mkdir(parents=True, exist_ok=True)
+        except OSError as erro:
+            messagebox.showerror(
+                "Pasta das guias",
+                f"Não foi possível usar {destino}.\n\n{erro}",
+            )
+            return
+        try:
+            bruto = (
+                json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if CONFIG_PATH.exists()
+                else {}
+            )
+            bruto["pasta_guias"] = str(destino)
+            temporario = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+            temporario.write_text(
+                json.dumps(bruto, ensure_ascii=False, indent=4) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(temporario, CONFIG_PATH)
+        except (OSError, ValueError) as erro:
+            messagebox.showerror(
+                "Pasta das guias",
+                f"Não foi possível gravar a configuração em {CONFIG_PATH}.\n\n{erro}",
+            )
+            return
+        if self.config is not None:
+            self.config.pasta_guias = destino
+        self._log(
+            f"Pasta dos PDFs definida: {destino}. Os XMLs de remessa continuam em "
+            f"{self.config.pasta_saida if self.config else DADOS_DIR / 'guias'}."
+        )
+        self.var_status.set(f"PDFs das guias serão salvos em {destino}.")
 
     def _abrir_pasta_config(self) -> None:
         try:
@@ -1340,7 +1702,7 @@ class AppGNRE:
             pass
         self._log(
             f"Portal estadual: navegador {estado}. "
-            "Use visível somente quando o portal pedir captcha."
+            "Se o portal pedir captcha, o navegador abre sozinho para você resolver."
         )
         self.var_status.set(f"Navegador do portal: {estado}.")
 
@@ -2356,6 +2718,7 @@ class AppGNRE:
         self.resultado = None
         self.pdf_path = None
         self._pdf_retry_id += 1
+        self._monitor_recibo = ""
         self.btn_emitir.configure(state="disabled")
         self._limpar_log()
         self.var_status.set("Emitindo guia...")
@@ -2421,6 +2784,7 @@ class AppGNRE:
                     uf_favorecida=uf,
                     data_vencimento=vencimento,
                     data_pagamento=pagamento,
+                    aguardar_segundos=60,
                     log=lambda mensagem: self.fila.put(("log", mensagem)),
                     ao_receber=lambda recibo: self.fila.put(("recibo", recibo)),
                 )
@@ -2470,6 +2834,7 @@ class AppGNRE:
         self.resultado = None
         self.pdf_path = None
         self._pdf_retry_id += 1
+        self._monitor_recibo = ""
         self.btn_emitir.configure(state="disabled")
         self._limpar_log()
         self.var_status.set(
@@ -2688,10 +3053,7 @@ class AppGNRE:
     def _salvar_pdfs_do_lote(self, itens: list[dict]) -> None:
         total = len(itens)
         plural = "s" if total > 1 else ""
-        inicial = Path(self.config.pasta_saida) if self.config else DADOS_DIR / "guias"
-        if not inicial.is_absolute():
-            inicial = DADOS_DIR / inicial
-        inicial.mkdir(parents=True, exist_ok=True)
+        inicial = self._pasta_guias()
         pasta = filedialog.askdirectory(
             parent=self.root,
             title=f"Salvar {'as' if plural else 'a'} guia{plural} em PDF",
@@ -2721,6 +3083,10 @@ class AppGNRE:
                     f"AVISO: guia {item['numero']} emitida, mas o PDF não foi copiado "
                     f"({erro}). Original em {item['destino']}."
                 )
+        for item in itens:
+            destino = item.get("destino")
+            if destino and Path(destino).exists():
+                self._abrir_pdf(Path(destino))
 
     def _oficializar_lote(self, itens: list[dict]) -> None:
         """Busca o PDF oficial de cada guia e substitui o PDF entregue."""
@@ -3053,19 +3419,38 @@ class AppGNRE:
                 "o lote quando o recibo anterior não gerou guia."
             )
             messagebox.showerror("Guia não emitida — rejeitada pelo portal", "\n".join(detalhe))
-        elif resultado.numero_recibo and resultado.situacao:
+        elif (
+            resultado.numero_recibo
+            and resultado.situacao
+            and str(resultado.situacao.get("codigo") or "") in {"100", "400", "401"}
+        ):
+            recibo = resultado.numero_recibo
             self.var_status.set(
-                f"Lote recebido — recibo {resultado.numero_recibo}. Ainda em processamento."
+                f"Lote recebido — recibo {recibo}. Acompanhe na janela da guia."
             )
-            detalhe = list(resultado.mensagens) or [
-                "O portal não confirmou o processamento dentro do tempo."
-            ]
-            detalhe.append(f"Recibo do lote: {resultado.numero_recibo}.")
-            detalhe.append(
-                "Clique de novo em 'Emitir guia' com o mesmo CT-e para "
-                "consultar o recibo e baixar a guia — o lote não é reenviado."
+            self._log(
+                f">>> Lote recebido (recibo {recibo}) e ainda em processamento. "
+                "A janela da guia acompanha o portal e entrega o PDF sozinha; "
+                "você já pode emitir outra guia agora."
             )
-            messagebox.showwarning("Lote recebido — aguardando o portal", "\n".join(detalhe))
+            try:
+                existente = JanelaGuia._por_recibo.get(recibo)
+                if existente is not None and existente.winfo_exists():
+                    existente.deiconify()
+                    existente.lift()
+                    existente.focus_force()
+                    self._log(
+                        f"A guia do recibo {recibo} já está sendo acompanhada "
+                        "na janela aberta."
+                    )
+                else:
+                    JanelaGuia(self.root, self, resultado)
+            except Exception as erro:
+                self._log(
+                    f"AVISO: não consegui abrir a janela da guia ({erro}); "
+                    "monitorando em segundo plano."
+                )
+                self._monitorar_recibo(resultado)
         elif resultado.ambiente == "portal":
             self.var_status.set("O portal estadual não concluiu a emissão.")
             detalhe = list(resultado.mensagens) or ["Falha não detalhada no portal."]
@@ -3075,8 +3460,8 @@ class AppGNRE:
                 mensagem
                 + "\n\nO navegador do robô está "
                 + ("visível." if self._portal_visivel else "oculto.")
-                + " Se o portal exigir captcha, ative 'Portal: navegador visível' "
-                "no menu e emita novamente.",
+                + " Se o portal pedir captcha, o navegador abre e espera você "
+                "resolver; a emissão continua sozinha depois.",
             )
         else:
             self.var_status.set("Falha na emissão. Veja o andamento.")
@@ -3274,6 +3659,130 @@ class AppGNRE:
         self._log("Tentando baixar o PDF em segundo plano (3 tentativas).")
         threading.Thread(target=trabalhar, daemon=True).start()
 
+    def _monitorar_recibo(self, resultado: ResultadoEmissao) -> None:
+        """Segue consultando o portal até a guia sair; entrega e abre sozinho."""
+        if (
+            self.config is None
+            or not resultado.numero_recibo
+            or resultado.ambiente not in ("1", "2")
+            or self._monitor_recibo == resultado.numero_recibo
+        ):
+            return
+        self._monitor_recibo = resultado.numero_recibo
+        meu_id = self._pdf_retry_id
+        recibo = resultado.numero_recibo
+        ambiente = resultado.ambiente
+        resumo = resultado.resumo_lote or {}
+        esperado = {
+            "valor_esperado": resumo.get("valor"),
+            "uf_esperada": resumo.get("uf_favorecida")
+            or (resultado.dados.uf_favorecida if resultado.dados else None),
+            "cnpj_esperado": resumo.get("cnpj"),
+            "chave_esperada": resultado.dados.chave if resultado.dados else None,
+        }
+        esperado = {chave: valor for chave, valor in esperado.items() if valor}
+        municipio = (
+            resultado.dados.emitente.municipio_nome
+            if resultado.dados and resultado.dados.emitente
+            else ""
+        )
+
+        def trabalhar() -> None:
+            self.fila.put(
+                (
+                    "log",
+                    f"Monitorando o recibo {recibo}: quando o portal concluir, a "
+                    "guia é salva e aberta automaticamente.",
+                )
+            )
+            limite = time.monotonic() + 4 * 3600
+            proximo_aviso = time.monotonic() + 600
+            while time.monotonic() < limite:
+                time.sleep(60)
+                if self._pdf_retry_id != meu_id:
+                    return
+                try:
+                    recuperacao = baixar_pdf_recibo(
+                        recibo,
+                        config=self.config,
+                        ambiente=ambiente,
+                        municipio_nome=municipio,
+                        gerar_local=True,
+                    )
+                except Exception as erro:
+                    self.fila.put(
+                        (
+                            "log",
+                            f"Monitor: o portal não respondeu ({erro}); "
+                            "consultando de novo em 1 minuto.",
+                        )
+                    )
+                    continue
+                if not recuperacao.pdf_path:
+                    codigo = str((recuperacao.situacao or {}).get("codigo") or "")
+                    if codigo in {"402", "403", "404"} and not guias_pagaveis(
+                        recuperacao.guias
+                    ):
+                        descricao = (recuperacao.situacao or {}).get("descricao") or ""
+                        self._monitor_recibo = ""
+                        if codigo == "404":
+                            texto = (
+                                f"O portal descartou o lote do recibo {recibo} "
+                                f"(404: {descricao}). Emita de novo para reenviar; "
+                                "nada foi pago nem emitido."
+                            )
+                        else:
+                            texto = (
+                                f"O portal concluiu o recibo {recibo} sem emitir "
+                                f"guia ({codigo}: {descricao}). Não há guia para "
+                                "pagar; corrija o motivo e emita de novo."
+                            )
+                        self.fila.put(("erro", texto))
+                        return
+                    if time.monotonic() >= proximo_aviso:
+                        self.fila.put(
+                            (
+                                "log",
+                                f"Monitor: recibo {recibo} ainda em processamento "
+                                "no portal; seguindo...",
+                            )
+                        )
+                        proximo_aviso = time.monotonic() + 600
+                    continue
+                divergencias = conferir_guias(
+                    guias_pagaveis(recuperacao.guias), **esperado
+                )
+                if divergencias:
+                    self._monitor_recibo = ""
+                    self.fila.put(
+                        (
+                            "erro",
+                            "A guia do recibo "
+                            + recibo
+                            + " não confere com o CT-e; nenhum PDF foi entregue.\n\n- "
+                            + "\n- ".join(divergencias),
+                        )
+                    )
+                    return
+                resultado.situacao = recuperacao.situacao
+                resultado.guias = recuperacao.guias
+                self._monitor_recibo = ""
+                self.fila.put(
+                    (
+                        "pdf_preparado",
+                        (
+                            meu_id,
+                            resultado,
+                            recuperacao.pdf_path,
+                            recuperacao.validacao,
+                            bool(resultado.pdf_path),
+                        ),
+                    )
+                )
+                return
+
+        threading.Thread(target=trabalhar, daemon=True).start()
+
     def _pdf_preparado(
         self,
         meu_id: int,
@@ -3313,6 +3822,11 @@ class AppGNRE:
                 if aplicado:
                     resultado.pdf_path = aplicado
                 self._log(mensagem)
+                if aplicado:
+                    self.var_status.set(
+                        f"Guia final pronta para pagamento: {aplicado.name}"
+                    )
+                    self._abrir_pdf(aplicado)
             else:
                 self._log(f"PDF oficial confirmado em {caminho}.")
             return
@@ -3324,7 +3838,10 @@ class AppGNRE:
         self._abrir_pdf(destino)
 
     def _pasta_guias(self) -> Path:
-        pasta = Path(self.config.pasta_saida) if self.config else DADOS_DIR / "guias"
+        if self.config is None:
+            pasta = DADOS_DIR / "guias"
+        else:
+            pasta = self.config.pasta_guias or self.config.pasta_saida
         if not pasta.is_absolute():
             pasta = DADOS_DIR / pasta
         pasta.mkdir(parents=True, exist_ok=True)
@@ -3593,14 +4110,14 @@ class DialogoCertificado(Janela):
         arquivo = filedialog.askopenfilename(
             parent=self,
             title="Selecionar certificado e-CNPJ",
-            initialdir=self._pasta_dialogo("pasta_pfx", DADOS_DIR) or None,
+            initialdir=self.app._pasta_dialogo("pasta_pfx", DADOS_DIR) or None,
             filetypes=[
                 ("Certificado digital", "*.pfx *.p12"),
                 ("Todos os arquivos", "*.*"),
             ],
         )
         if arquivo:
-            self._lembrar_pasta("pasta_pfx", arquivo)
+            self.app._lembrar_pasta("pasta_pfx", arquivo)
             self.var_pfx.set(arquivo)
 
     def _salvar(self) -> None:

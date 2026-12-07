@@ -64,8 +64,11 @@ CODIGOS_GUIA_OK = {"0"}
 # Espera pela resposta do processamento (consulta pura, pode ser repetida):
 # timeout curto por tentativa, esperas crescentes e teto total por ambiente.
 POLL_TIMEOUT = {"1": 15, "2": 20}
-POLL_PRAZO = {"1": 120, "2": 180}
-POLL_ESPERAS = (0.4, 0.7, 1.0, 1.4, 1.8)
+# O portal GNRE pode levar muitos minutos para concluir o lote (401);
+# a espera é por prazo e não por número de consultas.
+POLL_PRAZO = {"1": 1800, "2": 900}
+POLL_INTERVALO = {"1": 3.0, "2": 3.0}
+POLL_REGISTRO_S = 20.0
 
 
 class ErroGNRE(RuntimeError):
@@ -124,6 +127,7 @@ class ConfigGNRE:
     senha: str
     ambiente: str = "2"
     pasta_saida: Path = Path("guias")
+    pasta_guias: Path | None = None
     arquivo_regras: Path = Path("regras_uf.json")
     timeout: int = 180
     tentativas: int = 24
@@ -211,11 +215,19 @@ def carregar_config(
     if not bruto.get("pfx_path"):
         raise ErroGNRE("Informe 'pfx_path' no config.json.")
 
+    pasta_guias_bruta = str(bruto.get("pasta_guias") or "").strip()
+    pasta_guias = None
+    if pasta_guias_bruta:
+        pasta_guias = Path(pasta_guias_bruta)
+        if not pasta_guias.is_absolute():
+            pasta_guias = base / pasta_guias
+
     return ConfigGNRE(
         caminho_pfx=resolver(bruto.get("pfx_path"), ""),
         senha=str(senha),
         ambiente=str(bruto.get("ambiente", "2")),
         pasta_saida=resolver(bruto.get("pasta_saida"), "guias"),
+        pasta_guias=pasta_guias,
         arquivo_regras=resolver(bruto.get("arquivo_regras"), "regras_uf.json"),
         timeout=int(bruto.get("timeout", 60)),
         tentativas=max(1, int(bruto.get("tentativas", 24))),
@@ -1205,6 +1217,11 @@ def analisar_recepcao(xml_bytes: bytes) -> dict:
                 " O CNPJ do emitente não está habilitado para o WebService neste ambiente; "
                 "solicite 'Uso do WebService' no portal GNRE (Automação) para esse CNPJ."
             ),
+            "197": (
+                " O portal recusou o recebimento do lote. Em homologação normalmente é o "
+                "CNPJ sem 'Uso do WebService' habilitado nesse ambiente; em produção costuma "
+                "ser instabilidade do portal — tente novamente em instantes."
+            ),
         }.get(situacao["codigo"], "")
         raise ErroGNRE(
             f"Lote não recebido ({situacao['codigo']}: {situacao['descricao']}).{dica}"
@@ -1773,6 +1790,17 @@ def _registrar_no_indice(
         print(f"Aviso: não foi possível gravar {caminho.name}: {erro}", file=sys.stderr)
 
 
+def _erro_603(recibo: str, uf: str, cnpj_certificado: str) -> str:
+    return (
+        f"O portal não gera a guia do recibo {recibo}: ele foi recebido com outro "
+        f"certificado, e o CNPJ do certificado atual ({cnpj_certificado}) difere do "
+        "que consta no recibo (erro 603). Reenviar devolve o mesmo recibo. Se o "
+        "lote foi enviado com outro certificado, use esse certificado em "
+        f"'Certificado digital'; caso contrário, peça ao portal GNRE (UF {uf}) a "
+        "liberação do lote antes de emitir de novo."
+    )
+
+
 def emitir_guia(
     caminho_cte: str | Path,
     config: ConfigGNRE | None = None,
@@ -1789,12 +1817,21 @@ def emitir_guia(
     ao_receber: Callable[[str], None] | None = None,
     cert: Certificado | None = None,
     cliente: ClienteGNRE | None = None,
+    aguardar_segundos: float | None = None,
 ) -> ResultadoEmissao:
     if config is None:
         config = carregar_config()
     ambiente = str(ambiente or config.ambiente)
     if ambiente not in URLS:
         raise ErroGNRE("Ambiente deve ser '1' (produção) ou '2' (homologação).")
+    prazo_consulta = (
+        float(aguardar_segundos)
+        if aguardar_segundos and aguardar_segundos > 0
+        else float(POLL_PRAZO[ambiente])
+    )
+
+    def rotulo_prazo(segundos: float) -> str:
+        return f"{int(segundos)}s" if segundos < 120 else f"{int(segundos) // 60} min"
 
     def registrar(mensagem: str) -> None:
         if log:
@@ -1936,6 +1973,12 @@ def emitir_guia(
             registrar(
                 f"Contribuinte da GNRE: {contribuinte.nome} (CNPJ {contribuinte.cnpj}, "
                 f"UF {contribuinte.uf or 'não informada'})."
+            )
+            # Os certificados Eskimo e Transreis são aceitos. Quando o CNPJ do
+            # certificado difere do contribuinte só registra o aviso: o portal
+            # pode devolver 603, mas não bloqueia o envio no app.
+            cert_divergente = emitir and (
+                somente_digitos(cert.cnpj) != somente_digitos(contribuinte.cnpj)
             )
 
             lote_xml, resumo_lote = montar_lote(
@@ -2094,18 +2137,20 @@ def emitir_guia(
                 else:
                     situacao_anterior = anterior["situacao"]["codigo"]
                     if situacao_anterior in CODIGOS_PENDENTES:
-                        # A UF pode concluir logo depois: aguarda em vez de devolver
-                        # o recibo para o usuário clicar novamente.
-                        prazo = time.monotonic() + (120 if ambiente == "1" else 90)
+                        # O portal pode levar muitos minutos; continua consultando
+                        # dentro da mesma emissão em vez de pedir outro clique.
+                        registrar(
+                            "O lote anterior ainda está em processamento "
+                            f"({situacao_anterior}); consultando por até "
+                            f"{rotulo_prazo(prazo_consulta)}..."
+                        )
+                        prazo = time.monotonic() + prazo_consulta
+                        ultimo_registro = time.monotonic()
                         while (
                             situacao_anterior in CODIGOS_PENDENTES
                             and time.monotonic() < prazo
                         ):
-                            registrar(
-                                "O lote anterior ainda está em processamento "
-                                f"({situacao_anterior}); aguardando o portal..."
-                            )
-                            time.sleep(max(config.intervalo, 3))
+                            time.sleep(POLL_INTERVALO[ambiente])
                             try:
                                 anterior = cliente.consultar_lote(
                                     recibo_anterior,
@@ -2115,9 +2160,20 @@ def emitir_guia(
                             except ErroGNRE as erro:
                                 registrar(f"Portal não respondeu ({erro}); tentando de novo.")
                                 continue
-                            situacao_anterior = anterior["situacao"]["codigo"]
+                            codigo_novo = anterior["situacao"]["codigo"]
                             resultado.situacao = anterior["situacao"]
                             resultado.guias = anterior["guias"]
+                            agora = time.monotonic()
+                            if (
+                                codigo_novo != situacao_anterior
+                                or agora - ultimo_registro >= POLL_REGISTRO_S
+                            ):
+                                registrar(
+                                    "O lote anterior continua em processamento "
+                                    f"({codigo_novo or 'sem código'}); aguardando o portal..."
+                                )
+                                ultimo_registro = agora
+                            situacao_anterior = codigo_novo
                         resultado.numero_recibo = recibo_anterior
                         resultado.situacao = anterior["situacao"]
                         resultado.guias = anterior["guias"]
@@ -2189,16 +2245,34 @@ def emitir_guia(
                         resultado.numero_recibo = recibo_anterior
                         resultado.situacao = anterior["situacao"]
                         resultado.guias = anterior["guias"]
+                        if cert_divergente:
+                            resultado.avisos.append(
+                                f"Atenção: o certificado atual (CNPJ {cert.cnpj}) não é o "
+                                f"do contribuinte ({contribuinte.cnpj}). Se este lote foi "
+                                "enviado com outro certificado, o portal não vai gerar a "
+                                "guia (erro 603); consulte com o certificado correto."
+                            )
                         resultado.mensagens.append(
                             f"O CT-e {dados.numero} já tem lote em processamento (recibo "
                             f"{recibo_anterior}); nenhum lote novo foi enviado. Clique de "
                             "novo em 'Emitir guia' em alguns minutos."
                         )
                         return resultado
+                    if situacao_anterior == "603":
+                        raise ErroGNRE(
+                            _erro_603(recibo_anterior, favorecida, cert.cnpj)
+                        )
                     registrar(
                         f"Lote anterior ({recibo_anterior}) não gerou guia válida "
                         f"(situação {situacao_anterior}); seguindo com o envio."
                     )
+
+            if cert_divergente:
+                registrar(
+                    f"Atenção: o certificado é de {cert.razao_social} "
+                    f"(CNPJ {cert.cnpj}) e o contribuinte é {contribuinte.nome} "
+                    f"(CNPJ {contribuinte.cnpj}); seguindo com o envio."
+                )
 
             if ambiente == "1":
                 disponibilidade = cliente.disponibilidade_uf(favorecida)
@@ -2235,16 +2309,30 @@ def emitir_guia(
                 f"(receita {regras.receita}, UF {favorecida})..."
             )
             t0 = time.monotonic()
-            try:
-                recepcao = cliente.recepcionar_lote(lote_xml)
-            except ErroGNRE:
-                salvar_bruto("recepcao_erro")
-                if cliente.ultima_resposta is None:
-                    resultado.avisos.append(
-                        "Sem resposta do portal durante a recepção: o lote pode ter sido aceito. "
-                        "Confira no portal GNRE antes de reenviar."
-                    )
-                raise
+            recepcao: dict | None = None
+            tentativas_recepcao = 3
+            for tentativa_recepcao in range(1, tentativas_recepcao + 1):
+                try:
+                    recepcao = cliente.recepcionar_lote(lote_xml)
+                    break
+                except ErroGNRE as erro:
+                    # 197 é recusa genérica do portal e costuma ser passageira:
+                    # o mesmo lote é reenviado (o portal deduplica por CT-e, não
+                    # gera guia em duplicidade).
+                    if "(197" in str(erro) and tentativa_recepcao < tentativas_recepcao:
+                        registrar(
+                            "O portal recusou o recebimento (197); nova tentativa "
+                            f"em 5s ({tentativa_recepcao}/{tentativas_recepcao - 1})."
+                        )
+                        time.sleep(5)
+                        continue
+                    salvar_bruto("recepcao_erro")
+                    if cliente.ultima_resposta is None:
+                        resultado.avisos.append(
+                            "Sem resposta do portal durante a recepção: o lote pode ter sido aceito. "
+                            "Confira no portal GNRE antes de reenviar."
+                        )
+                    raise
             etapa("recepcao", t0)
             resultado.numero_recibo = recepcao["numero_recibo"]
             resultado.situacao = recepcao["situacao"]
@@ -2275,32 +2363,103 @@ def emitir_guia(
             # o portal responde devagar, o limite cresce para não perder a
             # resposta que estava a caminho.
             limite_poll = POLL_TIMEOUT[ambiente]
-            esperas = POLL_ESPERAS
             t0 = time.monotonic()
-            prazo_final = t0 + POLL_PRAZO[ambiente]
-            for tentativa in range(1, config.tentativas + 1):
+            prazo_final = t0 + prazo_consulta
+            registrar(
+                "Lote enviado; consultando o portal por até "
+                f"{rotulo_prazo(prazo_consulta)} para concluir a guia..."
+            )
+            ultimo_registro = time.monotonic()
+            ultimo_codigo = ""
+            tentativa = 0
+            reenvios_404 = 0
+            recibos_404: set[str] = set()
+            while time.monotonic() < prazo_final:
+                tentativa += 1
                 codigo = consulta["situacao"]["codigo"]
                 if codigo in CODIGOS_CONCLUIDOS:
                     break
                 if codigo and codigo not in CODIGOS_PENDENTES:
+                    if codigo == "603":
+                        raise ErroGNRE(
+                            "Processamento interrompido (603). "
+                            + _erro_603(resultado.numero_recibo, favorecida, cert.cnpj)
+                        )
+                    # 404 = o portal falhou ao processar o lote e pede reenvio
+                    # explícito. O portal deduplica por CT-e: se o reenvio devolver
+                    # o mesmo recibo, não existe lote novo e a guia não vai sair.
+                    if codigo == "404":
+                        if resultado.numero_recibo in recibos_404:
+                            resultado.situacao = consulta["situacao"]
+                            resultado.guias = consulta["guias"]
+                            raise ErroGNRE(
+                                "O portal mantém o lote recibo "
+                                f"{resultado.numero_recibo} com erro de "
+                                f"processamento (404: {consulta['situacao']['descricao']}) "
+                                "mesmo após o reenvio; o reenvio devolve esse mesmo "
+                                "recibo, então o portal não vai gerar a guia por ele. "
+                                f"Peça a liberação desse lote ao portal GNRE (UF "
+                                f"{favorecida}) ou emita a guia pelo site do portal."
+                            )
+                        if reenvios_404 < 2:
+                            recibos_404.add(resultado.numero_recibo)
+                            reenvios_404 += 1
+                            registrar(
+                                "O portal não processou o lote (404: "
+                                f"{consulta['situacao']['descricao']}); reenviando "
+                                f"automaticamente ({reenvios_404}/2)..."
+                            )
+                            time.sleep(5)
+                            recepcao = cliente.recepcionar_lote(lote_xml)
+                            resultado.numero_recibo = recepcao["numero_recibo"]
+                            if ao_receber is not None:
+                                ao_receber(resultado.numero_recibo)
+                            resultado.retorno_path = _salvar(
+                                config.pasta_saida / f"{base}_recepcao.xml",
+                                recepcao["xml"],
+                            )
+                            registrar(
+                                f"Lote reenviado. Recibo {resultado.numero_recibo} "
+                                f"({recepcao['situacao']['codigo']}: "
+                                f"{recepcao['situacao']['descricao']})."
+                            )
+                            consulta = {
+                                "situacao": {
+                                    "codigo": "",
+                                    "descricao": "aguardando processamento",
+                                },
+                                "guias": [],
+                                "pdf": None,
+                            }
+                            resultado.situacao = recepcao["situacao"]
+                            resultado.guias = []
+                            ultimo_codigo = ""
+                            continue
+                        resultado.situacao = consulta["situacao"]
+                        resultado.guias = consulta["guias"]
+                        raise ErroGNRE(
+                            "O portal descartou o lote (404: "
+                            f"{consulta['situacao']['descricao']}) mesmo após o "
+                            "reenvio automático. Clique em 'Emitir guia' de novo "
+                            "para enviar o lote outra vez."
+                        )
                     raise ErroGNRE(
                         f"Processamento interrompido ({codigo}: {consulta['situacao']['descricao']})."
                     )
-                if time.monotonic() > prazo_final:
-                    registrar(
-                        "Tempo máximo de espera do processamento atingido; "
-                        "a guia pode ser buscada clicando de novo com o mesmo CT-e."
-                    )
-                    break
-                if tentativa > 1 or codigo:
-                    espera = min(
-                        config.intervalo, esperas[min(tentativa - 2, len(esperas) - 1)]
-                    )
-                    registrar(
-                        f"Lote ainda em processamento ({codigo or 'sem código'}); "
-                        f"aguardando {espera:.1f}s..."
-                    )
-                    time.sleep(espera)
+                if tentativa > 1:
+                    time.sleep(POLL_INTERVALO[ambiente])
+                    agora = time.monotonic()
+                    if (
+                        codigo != ultimo_codigo
+                        or agora - ultimo_registro >= POLL_REGISTRO_S
+                    ):
+                        registrar(
+                            "Lote em processamento no portal "
+                            f"({codigo or 'sem código'}); aguardando... "
+                            f"({int(max(prazo_final - agora, 0))}s restantes)"
+                        )
+                        ultimo_registro = agora
+                        ultimo_codigo = codigo
                 try:
                     consulta = cliente.consultar_lote(
                         resultado.numero_recibo,
@@ -2311,17 +2470,18 @@ def emitir_guia(
                     salvar_bruto("resultado_erro")
                     ultima_falha = str(erro)
                     falhas_seguidas += 1
-                    registrar(
-                        f"Portal não respondeu em {limite_poll}s; consultando de novo "
-                        f"(falha {falhas_seguidas}/{config.tentativas})."
-                    )
+                    if falhas_seguidas <= 3 or falhas_seguidas % 10 == 0:
+                        registrar(
+                            f"Portal não respondeu em {limite_poll}s; consultando de novo "
+                            f"(falha {falhas_seguidas})."
+                        )
                     if limite_poll < 60:
                         limite_poll = min(limite_poll * 2, 60)
                         registrar(
                             f"O portal está respondendo devagar; próxima consulta "
                             f"espera até {limite_poll}s."
                         )
-                    if tentativa >= config.tentativas or falhas_seguidas >= 6:
+                    if falhas_seguidas >= 30:
                         break
                     continue
                 ultima_falha = None
@@ -2333,9 +2493,12 @@ def emitir_guia(
                 resultado.sucesso = False
                 if resultado.situacao and resultado.situacao["codigo"] in CODIGOS_PENDENTES:
                     texto = (
-                        "O lote continua em processamento no portal. "
-                        f"Recibo {resultado.numero_recibo}: clique de novo em "
-                        "'Emitir guia' em alguns minutos para buscar a guia."
+                        "O portal ainda não concluiu o lote depois de "
+                        f"{rotulo_prazo(prazo_consulta)} de consulta. "
+                        f"Recibo {resultado.numero_recibo}: o lote está em processamento. "
+                        "No app, a janela da guia continua acompanhando e entrega o PDF "
+                        "sozinha; fora do app, clique de novo em 'Emitir guia' com o "
+                        "mesmo CT-e mais tarde para buscar a guia (nada novo será enviado)."
                     )
                 else:
                     texto = (

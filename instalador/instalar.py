@@ -13,7 +13,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
-VERSAO = "3.2.12"
+VERSAO = "3.3.5"
 ATALHO = "Emissor de Guias"
 ATALHOS_ANTIGOS = ("Emissor GNRE",)
 PASTA_PROGRAMA = "GNRE"
@@ -30,7 +30,7 @@ SUCESSO = "#107C41"
 PERIGO = "#B3261E"
 
 CONFIG_MODELO = {
-    "pfx_path": "ESKIMO.pfx",
+    "pfx_path": "TRANSREIS.pfx",
     "ambiente": "2",
     "pasta_saida": "guias",
     "arquivo_regras": "regras_uf.json",
@@ -53,7 +53,7 @@ Esta pasta guarda toda a configuração e os arquivos gerados pelo programa.
 Nada é gravado na Área de Trabalho.
 
 config.json        configuração (caminhos relativos a esta pasta)
-ESKIMO.pfx         certificado digital A1 (quando copiado pelo instalador)
+TRANSREIS.pfx      certificado digital A1 (quando copiado pelo instalador)
 regras_uf.json     regras das UFs usadas quando o portal não responde
 schemas_gnre\\      esquemas XSD do lote GNRE 2.00
 cache\\             últimas configurações de UF obtidas do portal
@@ -81,7 +81,8 @@ PRIMEIRO USO EM UMA MÁQUINA NOVA
 --------------------------------
 A senha do certificado fica protegida pelo Windows e não acompanha a cópia
 para outra máquina. Abra o programa, clique em "Certificado digital",
-selecione ESKIMO.pfx nesta pasta e informe a senha uma única vez.
+selecione o certificado .pfx desta pasta (ex.: TRANSREIS.pfx) e informe a
+senha uma única vez.
 
 O padrão é Homologação (teste). A emissão em Produção exige escolha manual
 na tela e autorização da empresa.

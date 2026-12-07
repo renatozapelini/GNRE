@@ -57,8 +57,9 @@ def emitir(
     config = carregar()
     if visivel is not None:
         config["modo_visivel"] = bool(visivel)
-    # A escolha feita no app vale também no captcha: oculto continua oculto.
-    config["tentar_visivel_em_captcha"] = bool(config.get("modo_visivel", False))
+    # Portal pediu captcha: abre o navegador e espera o usuário resolver,
+    # mesmo que a emissão tenha começado oculta.
+    config["tentar_visivel_em_captcha"] = True
 
     def _log_portal(mensagem: str, nivel: str = "info") -> None:
         if log is None:
@@ -88,8 +89,8 @@ def emitir(
     resultado.pdf_path = None
     if entrega.estado == "captcha":
         resultado.mensagens = [
-            "O portal pediu captcha. Ative 'Portal: navegador visível' no menu "
-            "para concluir esta UF.",
+            "O portal pediu captcha e a emissão parou. Resolva o captcha no "
+            "navegador do portal e clique em 'Emitir guia' de novo.",
             entrega.mensagem,
         ]
     else:

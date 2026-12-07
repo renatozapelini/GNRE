@@ -125,6 +125,9 @@ class Runner:
             try:
                 paginas = contexto.pages
                 page = paginas[0] if paginas else contexto.new_page()
+                # Na retentativa visível o adapter precisa saber que o
+                # navegador está à vista para aguardar o captcha.
+                adapter.config = {**adapter.config, "modo_visivel": visivel}
                 return adapter.emitir(page, guia)
             finally:
                 try:

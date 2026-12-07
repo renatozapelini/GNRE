@@ -53,6 +53,43 @@ class BaseAdapter:
     def _cfg(self, chave: str, padrao=None):
         return self.config.get("ufs", {}).get(self.uf, {}).get(chave, padrao)
 
+    def aguardar_captcha(
+        self,
+        page: Page,
+        descricao: str,
+        pronto: Callable[[], bool],
+        limite_s: float = 600.0,
+    ) -> None:
+        """Espera o usuário resolver o captcha no navegador e seguir.
+
+        Com o navegador oculto não há como digitar o captcha: abre o navegador
+        (CaptchaRequerido) e repete a emissão. Visível, aguarda até o portal
+        liberar a próxima etapa.
+        """
+        if not self.config.get("modo_visivel", False):
+            raise CaptchaRequerido(f"{descricao}: o portal pediu captcha.")
+        self.log(
+            f"{descricao}: resolva o captcha no navegador; "
+            f"aguardando até {int(limite_s / 60)} minutos...",
+            "aviso",
+        )
+        limite = time.monotonic() + limite_s
+        while time.monotonic() < limite:
+            page.wait_for_timeout(1000)
+            try:
+                if pronto():
+                    self.log(
+                        f"{descricao}: captcha concluído; continuando emissão.",
+                        "aviso",
+                    )
+                    return
+            except Exception:
+                continue
+        raise FalhaPortal(
+            f"{descricao}: o captcha não foi resolvido em "
+            f"{int(limite_s / 60)} minutos."
+        )
+
     def esperar(self, page: Page, seletor: str, estado: str = "visible", timeout: int | None = None):
         timeout = timeout or self._cfg("timeout_ms", self.config.get("timeout_ms", 45000))
         try:

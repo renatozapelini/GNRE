@@ -5,7 +5,7 @@ from __future__ import annotations
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeout
 
 from ..models import Guia
-from .base import BaseAdapter, CaptchaRequerido, FalhaPortal, Resultado
+from .base import BaseAdapter, FalhaPortal, Resultado
 
 
 class AdapterSP(BaseAdapter):
@@ -28,7 +28,11 @@ class AdapterSP(BaseAdapter):
 
         if self.visivel(page, "#opcaoCaptcha2"):
             self.diagnostico(page, "captcha")
-            raise CaptchaRequerido("SP: a SEFAZ pediu o captcha de letras.")
+            self.aguardar_captcha(
+                page,
+                "SP: captcha de letras da consulta",
+                lambda: not self.visivel(page, "#opcaoCaptcha2"),
+            )
 
         erro = self.erro_na_pagina(page)
         if erro and not self.visivel(page, "#fsInformacaoDare"):
@@ -89,9 +93,27 @@ class AdapterSP(BaseAdapter):
         if not pdf:
             corpo = (page.content() or "").lower()
             if "requer validação adicional" in corpo or self.visivel(page, "#opcaoCaptcha2"):
-                raise CaptchaRequerido("SP: captcha exigido na geração do DARE.")
-            self.diagnostico(page, "geracao")
-            raise FalhaPortal("SP: o download do DARE não foi iniciado. " + self.erro_na_pagina(page))
+                self.diagnostico(page, "captcha_geracao")
+                self.aguardar_captcha(
+                    page,
+                    "SP: captcha da geração do DARE",
+                    lambda: not self.visivel(page, "#opcaoCaptcha2"),
+                )
+                try:
+                    with page.expect_download(timeout=60000) as evento:
+                        self.clicar(page, "#btnGerar")
+                    download = evento.value
+                    caminho = download.path()
+                    pdf = caminho.read_bytes() if caminho else b""
+                    nome = download.suggested_filename or "Dare.pdf"
+                except PlaywrightTimeout:
+                    pdf = b""
+            if not pdf:
+                self.diagnostico(page, "geracao")
+                raise FalhaPortal(
+                    "SP: o download do DARE não foi iniciado. "
+                    + self.erro_na_pagina(page)
+                )
 
         pix = ""
         if self.visivel(page, "#pixCopiaColaCodigo"):

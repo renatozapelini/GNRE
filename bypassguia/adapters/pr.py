@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from datetime import date
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeout
@@ -220,33 +221,58 @@ class AdapterPR(BaseAdapter):
         raise FalhaPortal("PR: botão Avançar indisponível " + self.erro_na_pagina(page))
 
     def _esperar_etapa_2(self, page: Page) -> None:
+        alvo = self._campo(page, "Data para Pagamento").locator(".multiselect__tags")
         try:
-            self._campo(page, "Data para Pagamento").locator(".multiselect__tags").wait_for(
-                state="visible", timeout=30000
-            )
+            alvo.wait_for(state="visible", timeout=30000)
         except PlaywrightTimeout as erro:
-            self._captcha_ou_falha(page, "etapa 1")
+            if self._captcha_ou_falha(page, "etapa 1"):
+                self.aguardar_captcha(
+                    page, "PR: captcha da etapa 1", lambda: alvo.is_visible()
+                )
+                if not alvo.is_visible():
+                    self._avancar_se_preciso(page)
+                return
             raise FalhaPortal("PR: a etapa 1 não abriu. " + self.erro_na_pagina(page)) from erro
 
     def _esperar_etapa_2_final(self, page: Page) -> None:
+        alvo = self._campo(page, "Valor Principal (R$)").locator("input")
         try:
-            self._campo(page, "Valor Principal (R$)").locator("input").wait_for(
-                state="visible", timeout=45000
-            )
+            alvo.wait_for(state="visible", timeout=45000)
         except PlaywrightTimeout as erro:
-            self._captcha_ou_falha(page, "etapa 2")
+            if self._captcha_ou_falha(page, "etapa 2"):
+                self.aguardar_captcha(
+                    page, "PR: captcha da etapa 2", lambda: alvo.is_visible()
+                )
+                if not alvo.is_visible():
+                    self._avancar_se_preciso(page)
+                return
             raise FalhaPortal(
                 "PR: a etapa 2 não abriu. " + self.erro_na_pagina(page)
             ) from erro
 
-    def _captcha_ou_falha(self, page: Page, etapa: str) -> None:
-        texto = normalizar(page.inner_text("body"))[:4000]
-        if "NAO FOI POSSIVEL CONTINUAR" in texto or "SCORE (0" in texto:
+    def _avancar_se_preciso(self, page: Page) -> None:
+        try:
+            self._clicar_avancar(page)
+        except FalhaPortal:
+            pass
+
+    def _captcha_na_pagina(self, page: Page) -> bool:
+        try:
+            texto = normalizar(page.inner_text("body"))[:4000]
+        except Exception:
+            return False
+        return "NAO FOI POSSIVEL CONTINUAR" in texto or "SCORE (0" in texto
+
+    def _captcha_ou_falha(self, page: Page, etapa: str) -> bool:
+        if self._captcha_na_pagina(page):
             self.diagnostico(page, f"captcha_{etapa}")
-            raise CaptchaRequerido(
-                "PR: o portal recusou a emissão automática (reCAPTCHA). "
-                "Abrindo o navegador para concluir com o usuário."
-            )
+            if not self.config.get("modo_visivel", False):
+                raise CaptchaRequerido(
+                    "PR: o portal recusou a emissão automática (reCAPTCHA). "
+                    "Abrindo o navegador para concluir com o usuário."
+                )
+            return True
+        return False
 
     def _escolher_data(
         self, page: Page, rotulo: str, alvo: date
@@ -392,21 +418,52 @@ class AdapterPR(BaseAdapter):
 
     # ------------------------------------------------------------------- emissão
     def _emitir(self, page: Page) -> dict:
+        capturadas: list = []
+
+        def anotar(resposta):
+            if "/v1/emissao-grpr/emitir" in resposta.url:
+                capturadas.append(resposta)
+
+        page.on("response", anotar)
+        houve_captcha = False
         try:
-            with page.expect_response(
-                lambda resposta: "/v1/emissao-grpr/emitir" in resposta.url,
-                timeout=120000,
-            ) as evento:
-                self.clicar_texto(page, "Emitir Guia")
-            resposta = evento.value
-            dados = resposta.json() if resposta.ok else {}
+            self.clicar_texto(page, "Emitir Guia")
+            prazo = time.monotonic() + 120
+            while not capturadas and time.monotonic() < prazo:
+                if self._captcha_ou_falha(page, "emissao"):
+                    houve_captcha = True
+                    # Se o usuário mesmo clicar em Emitir Guia depois do
+                    # captcha, a resposta chega e nada é clicado de novo.
+                    self.aguardar_captcha(
+                        page,
+                        "PR: captcha da emissão",
+                        lambda: bool(capturadas) or not self._captcha_na_pagina(page),
+                    )
+                    break
+                page.wait_for_timeout(1000)
+            if not capturadas:
+                if not houve_captcha:
+                    self.diagnostico(page, "emissao")
+                    raise FalhaPortal(
+                        "PR: o portal não respondeu à emissão. "
+                        + self.erro_na_pagina(page)
+                    )
+                with page.expect_response(
+                    lambda resposta: "/v1/emissao-grpr/emitir" in resposta.url,
+                    timeout=120000,
+                ) as evento:
+                    self.clicar_texto(page, "Emitir Guia")
+                capturadas.append(evento.value)
         except PlaywrightTimeout as erro:
-            self._captcha_ou_falha(page, "emissao")
             self.diagnostico(page, "emissao")
             raise FalhaPortal(
                 "PR: o portal não respondeu à emissão. " + self.erro_na_pagina(page)
             ) from erro
+        finally:
+            page.remove_listener("response", anotar)
 
+        resposta = capturadas[0]
+        dados = resposta.json() if resposta.ok else {}
         if dados.get("temErro") or dados.get("erro"):
             self.diagnostico(page, "emissao_erro")
             raise FalhaPortal("PR: " + self._mensagem_erro(dados, page))
