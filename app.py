@@ -423,7 +423,9 @@ class Acompanhamento:
             else ""
         )
         limite = time.monotonic() + 4 * 3600
-        intervalo = 20
+        # A primeira consulta é imediata: o painel assume a guia logo depois da
+        # emissão e entrega o PDF sem esperar o ciclo de 60s.
+        intervalo = 2
         if self.app.config is None:
             self.fila.put(
                 ("erro", "Configuração indisponível; não consigo consultar o portal.")
@@ -4722,7 +4724,7 @@ class AppGNRE:
                 uf_favorecida=uf,
                 data_vencimento=vencimento,
                 data_pagamento=pagamento,
-                aguardar_segundos=60,
+                aguardar_segundos=30,
                 log=registrar,
                 ao_receber=ao_receber,
                 cert=cert,
@@ -5571,6 +5573,10 @@ class AppGNRE:
                     f"O lote já foi recebido pelo portal (recibo {resultado.numero_recibo}). "
                     "O app segue acompanhando o recibo no painel Guias em acompanhamento."
                 )
+                if origem == "portal":
+                    # Falha do portal com recibo existente: nada a reenviar agora;
+                    # o painel consulta sozinho e entrega o PDF quando liberar.
+                    self._acompanhar_recibo(resultado)
             messagebox.showerror(titulo, "\n".join(detalhe))
 
         self.em_execucao = False
@@ -5638,9 +5644,11 @@ class AppGNRE:
             linhas.append("Ainda em processamento no portal:")
             for item in pendentes:
                 linhas.append(f"- CT-e {item['numero']}: {item['mensagem']}")
+                if item.get("resultado") is not None:
+                    self._acompanhar_recibo(item["resultado"])
             linhas.append(
-                "Reenvie o mesmo lote depois: os CT-es já emitidos são apenas "
-                "consultados, sem novo envio."
+                "O painel Guias em acompanhamento segue esses recibos sozinho e "
+                "salva/abre o PDF automaticamente quando o portal concluir."
             )
         if indisponiveis:
             linhas.append("")

@@ -2310,7 +2310,9 @@ def emitir_guia(
                     anterior = None
                     ultima_excecao: ErroGNRE | None = None
                     espera_consulta = limite_consulta
-                    prazo_consulta = time.monotonic() + (150 if ambiente == "1" else 120)
+                    prazo_tentativas = time.monotonic() + (
+                        150 if ambiente == "1" else 120
+                    )
                     for tentativa in range(1, 4):
                         if tentativa > 1:
                             registrar(
@@ -2334,7 +2336,7 @@ def emitir_guia(
                                 f"(tentativa {tentativa}/3)."
                             )
                             espera_consulta = min(espera_consulta + 30, 120)
-                        if time.monotonic() > prazo_consulta:
+                        if time.monotonic() > prazo_tentativas:
                             break
                     if anterior is None and ultima_excecao is not None:
                         raise ultima_excecao
@@ -2399,54 +2401,26 @@ def emitir_guia(
                             f"não respondeu à consulta do recibo {recibo_anterior} agora."
                         )
                         resultado.mensagens.append(
-                            "Nenhum lote novo foi enviado. Clique de novo em "
-                            "'Emitir guia' com o mesmo CT-e para consultar o "
-                            f"recibo {recibo_anterior} e obter a guia."
+                            "Nenhum lote novo foi enviado. O painel Guias em "
+                            f"acompanhamento segue consultando o recibo "
+                            f"{recibo_anterior} sozinho e entrega o PDF quando o "
+                            "portal responder."
                         )
                         return resultado
                 else:
                     situacao_anterior = anterior["situacao"]["codigo"]
+                    resultado.numero_recibo = recibo_anterior
+                    resultado.situacao = anterior["situacao"]
+                    resultado.guias = anterior["guias"]
                     if situacao_anterior in CODIGOS_PENDENTES:
-                        # O portal pode levar muitos minutos; continua consultando
-                        # dentro da mesma emissão em vez de pedir outro clique.
+                        # A espera longa fica com o painel Guias em acompanhamento:
+                        # a emissão devolve o recibo na hora em vez de segurar a
+                        # interface por dezenas de minutos.
                         registrar(
-                            "O lote anterior ainda está em processamento "
-                            f"({situacao_anterior}); consultando por até "
-                            f"{rotulo_prazo(prazo_consulta)}..."
+                            f"O lote anterior segue em processamento "
+                            f"({situacao_anterior}); o painel Guias em "
+                            "acompanhamento continua consultando sozinho."
                         )
-                        prazo = time.monotonic() + prazo_consulta
-                        ultimo_registro = time.monotonic()
-                        while (
-                            situacao_anterior in CODIGOS_PENDENTES
-                            and time.monotonic() < prazo
-                        ):
-                            time.sleep(POLL_INTERVALO[ambiente])
-                            try:
-                                anterior = cliente.consultar_lote(
-                                    recibo_anterior,
-                                    incluir_pdf=False,
-                                    timeout=espera_consulta,
-                                )
-                            except ErroGNRE as erro:
-                                registrar(f"Portal não respondeu ({erro}); tentando de novo.")
-                                continue
-                            codigo_novo = anterior["situacao"]["codigo"]
-                            resultado.situacao = anterior["situacao"]
-                            resultado.guias = anterior["guias"]
-                            agora = time.monotonic()
-                            if (
-                                codigo_novo != situacao_anterior
-                                or agora - ultimo_registro >= POLL_REGISTRO_S
-                            ):
-                                registrar(
-                                    "O lote anterior continua em processamento "
-                                    f"({codigo_novo or 'sem código'}); aguardando o portal..."
-                                )
-                                ultimo_registro = agora
-                            situacao_anterior = codigo_novo
-                        resultado.numero_recibo = recibo_anterior
-                        resultado.situacao = anterior["situacao"]
-                        resultado.guias = anterior["guias"]
                     guias_ok = [
                         guia
                         for guia in anterior["guias"]
@@ -2509,8 +2483,9 @@ def emitir_guia(
                         if not resultado.pdf_path:
                             resultado.avisos.append(
                                 "A guia existe, mas o portal não entregou o PDF agora; "
-                                "clique de novo em 'Emitir guia' com o mesmo "
-                                f"CT-e para tentar baixar a guia do recibo {recibo_anterior}."
+                                "o app segue tentando o PDF oficial em segundo plano e "
+                                "abre a guia sozinho quando o portal responder "
+                                f"(recibo {recibo_anterior})."
                             )
                         return resultado
                     if situacao_anterior in CODIGOS_PENDENTES:
@@ -2526,8 +2501,9 @@ def emitir_guia(
                             )
                         resultado.mensagens.append(
                             f"O CT-e {dados.numero} já tem lote em processamento (recibo "
-                            f"{recibo_anterior}); nenhum lote novo foi enviado. Clique de "
-                            "novo em 'Emitir guia' em alguns minutos."
+                            f"{recibo_anterior}); nenhum lote novo foi enviado. O painel "
+                            "Guias em acompanhamento segue consultando sozinho e entrega "
+                            "o PDF automaticamente; você já pode emitir outra guia."
                         )
                         return resultado
                     if situacao_anterior == "603":
