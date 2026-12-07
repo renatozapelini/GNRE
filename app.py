@@ -1733,6 +1733,21 @@ class JanelaHistorico(Janela):
         )
 
 
+SENHA_ADMIN_ONLINE = (
+    "70843999db5af66731c57bfd8e7ac2c440eceaf2e348e1f3862be5fd594268b4"
+)
+SAL_SENHA_ONLINE = "gnre-relatorio-online-2026"
+
+
+def _senha_admin_ok(texto: str) -> bool:
+    import hashlib
+
+    return (
+        hashlib.sha256((SAL_SENHA_ONLINE + texto).encode("utf-8")).hexdigest()
+        == SENHA_ADMIN_ONLINE
+    )
+
+
 class JanelaRelatorioOnline(Janela):
     """Envio para a planilha do Drive e relatório mensal de todos os PCs."""
 
@@ -1751,6 +1766,7 @@ class JanelaRelatorioOnline(Janela):
         self.var_computador = tk.StringVar(value=self.dados["computador"])
         self.var_ativo = tk.BooleanVar(value=bool(self.dados["ativo"]))
         self.var_mes = tk.StringVar(value=self._meses()[-1])
+        self._campos_liberados = False
         self._montar()
         self._posicionar(master)
         self._atualizar_status()
@@ -1800,15 +1816,21 @@ class JanelaRelatorioOnline(Janela):
         ttk.Label(campos, text="URL do Web App:", style="Legenda.TLabel").grid(
             row=0, column=0, sticky="e", padx=(0, 6), pady=3
         )
-        ttk.Entry(campos, textvariable=self.var_url, width=58).grid(
-            row=0, column=1, sticky="we", pady=3
+        self.entrada_url = ttk.Entry(
+            campos, textvariable=self.var_url, width=58, state="readonly"
         )
+        self.entrada_url.grid(row=0, column=1, sticky="we", pady=3)
         ttk.Label(campos, text="Token:", style="Legenda.TLabel").grid(
             row=1, column=0, sticky="e", padx=(0, 6), pady=3
         )
-        ttk.Entry(campos, textvariable=self.var_token, width=30).grid(
-            row=1, column=1, sticky="w", pady=3
+        self.entrada_token = ttk.Entry(
+            campos, textvariable=self.var_token, width=34, state="readonly"
         )
+        self.entrada_token.grid(row=1, column=1, sticky="w", pady=3)
+        self.btn_desbloquear = ttk.Button(
+            campos, text="Desbloquear", command=self._desbloquear
+        )
+        self.btn_desbloquear.grid(row=1, column=2, sticky="w", padx=(8, 0), pady=3)
         ttk.Label(campos, text="Computador:", style="Legenda.TLabel").grid(
             row=2, column=0, sticky="e", padx=(0, 6), pady=3
         )
@@ -1875,6 +1897,69 @@ class JanelaRelatorioOnline(Janela):
         ttk.Button(moldura, text="Fechar", command=self.destroy).pack(
             anchor="e", pady=(10, 0)
         )
+
+    def _desbloquear(self) -> None:
+        if self._campos_liberados:
+            return
+        senha = self._pedir_senha_admin()
+        if senha is None:
+            return
+        if not _senha_admin_ok(senha):
+            self._dizer("Senha incorreta; os campos continuam bloqueados.", erro=True)
+            return
+        self._campos_liberados = True
+        self.entrada_url.configure(state="normal")
+        self.entrada_token.configure(state="normal")
+        self.btn_desbloquear.configure(text="Liberado", state="disabled")
+        self._dizer("Campos liberados para edição nesta janela.")
+
+    def _pedir_senha_admin(self) -> str | None:
+        janela = tk.Toplevel(self)
+        janela.title("Senha de administrador")
+        janela.configure(bg=CARTAO)
+        janela.resizable(False, False)
+        janela.transient(self)
+        moldura = ttk.Frame(janela, padding=(16, 12))
+        moldura.pack(fill="both", expand=True)
+        ttk.Label(
+            moldura,
+            text="A URL e o token só mudam com a senha de administrador.",
+            style="Legenda.TLabel",
+            wraplength=280,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+        var = tk.StringVar()
+        entrada = ttk.Entry(moldura, textvariable=var, show="*", width=34)
+        entrada.pack(fill="x")
+        resultado = {"senha": None}
+
+        def confirmar(_evento=None):
+            resultado["senha"] = var.get()
+            janela.destroy()
+
+        def cancelar(_evento=None):
+            janela.destroy()
+
+        botoes = ttk.Frame(moldura)
+        botoes.pack(fill="x", pady=(10, 0))
+        ttk.Button(
+            botoes, text="Desbloquear", style="Acao.TButton", command=confirmar
+        ).pack(side="right")
+        ttk.Button(botoes, text="Cancelar", command=cancelar).pack(
+            side="right", padx=(0, 8)
+        )
+        janela.bind("<Return>", confirmar)
+        janela.bind("<Escape>", cancelar)
+        janela.update_idletasks()
+        largura = janela.winfo_reqwidth()
+        altura = janela.winfo_reqheight()
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - largura) // 2)
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - altura) // 3)
+        janela.geometry(f"+{x}+{y}")
+        entrada.focus_set()
+        janela.grab_set()
+        janela.wait_window()
+        return resultado["senha"]
 
     def _atualizar_status(self) -> None:
         dados = self.dados
