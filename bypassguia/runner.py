@@ -21,11 +21,14 @@ from .adapters import (
 from .config import carregar
 from .models import Guia
 from .navegador import NavegadorAusente, instalado
-from .paths import DADOS, LOG_DIR, PERFIL_DIR, SAIDA_DIR
+from .paths import DADOS, LOG_DIR, PERFIL_DIR, PERFIL_FIREFOX_DIR, SAIDA_DIR
 from .pdfcheck import carimbar_nao_pague, conferir_pdf
 from .xml_reader import ErroXML, ler_xml
 
 INDICE_PATH = DADOS / "emitidas.json"
+
+NAVEGADOR_PADRAO = "firefox"
+NAVEGADOR_ESTADUAL_PADRAO = "chromium"
 
 Log = Callable[[str, str], None]
 
@@ -91,7 +94,9 @@ class Runner:
         )
         resultado = None
         try:
-            resultado = self._executar(adapter, guia, visivel, entrega)
+            resultado = self._executar(
+                adapter, guia, visivel, entrega, nacional=nacional
+            )
         except CaptchaRequerido as erro:
             if visivel or not self.config.get("tentar_visivel_em_captcha", True):
                 entrega.estado = "captcha"
@@ -106,7 +111,12 @@ class Runner:
             )
             try:
                 resultado = self._executar(
-                    adapter, guia, True, entrega, captcha_somente=somente
+                    adapter,
+                    guia,
+                    True,
+                    entrega,
+                    captcha_somente=somente,
+                    nacional=nacional,
                 )
             except CaptchaRequerido as novo:
                 entrega.estado = "captcha"
@@ -127,6 +137,17 @@ class Runner:
         return self._entregar(entrega, resultado)
 
     # ------------------------------------------------------------------ internos
+    def _navegador(self, nacional: bool = True) -> str:
+        # Site nacional: Firefox (decisão 2026-12-09). Portais estaduais:
+        # Chromium, que preenche os vue-multiselect do GR-PR sem os timeouts
+        # de estabilidade que o Firefox apresentou em produção (CT-e 4387).
+        if nacional:
+            chave, padrao = "navegador_robo", NAVEGADOR_PADRAO
+        else:
+            chave, padrao = "navegador_robo_estadual", NAVEGADOR_ESTADUAL_PADRAO
+        nome = str(self.config.get(chave) or padrao).strip().lower()
+        return nome if nome in {"firefox", "chromium"} else padrao
+
     def _executar(
         self,
         adapter,
@@ -134,11 +155,13 @@ class Runner:
         visivel: bool,
         entrega: Entrega,
         captcha_somente: bool = False,
+        nacional: bool = True,
     ):
-        if not instalado():
+        navegador = self._navegador(nacional)
+        if not instalado(navegador):
             raise NavegadorAusente(
-                "O navegador do portal não está instalado. Use Opções → "
-                "Instalar navegador do portal."
+                f"O navegador do portal ({navegador}) não está instalado. Use "
+                "o menu Portal: instalar navegador."
             )
         exibir_so = bool(self.config.get("exibir_somente_captcha", True))
         # Navegador normal (não headless) já aberto fora da tela: o portal é
@@ -164,20 +187,39 @@ class Runner:
         mostrar = visivel or fora_da_tela
         with sync_playwright() as playwright:
             try:
-                contexto = playwright.chromium.launch_persistent_context(
-                    str(PERFIL_DIR),
-                    channel="chromium",
-                    headless=not mostrar,
-                    viewport={"width": 1366, "height": 900},
-                    locale="pt-BR",
-                    accept_downloads=True,
-                    args=argumentos,
-                )
+                if navegador == "firefox":
+                    # O Firefox não aceita --window-position nem CDP: a janela
+                    # é criada normal e movida para fora da tela pela API do
+                    # Windows (bypassguia.janela), logo após abrir.
+                    contexto = playwright.firefox.launch_persistent_context(
+                        str(PERFIL_FIREFOX_DIR),
+                        headless=not mostrar,
+                        viewport={"width": 1366, "height": 900},
+                        locale="pt-BR",
+                        accept_downloads=True,
+                        firefox_user_prefs={
+                            "intl.accept_languages": "pt-BR, pt",
+                        },
+                    )
+                    if fora_da_tela or captcha_somente:
+                        from . import janela
+
+                        janela.mover_para_fora()
+                else:
+                    contexto = playwright.chromium.launch_persistent_context(
+                        str(PERFIL_DIR),
+                        channel="chromium",
+                        headless=not mostrar,
+                        viewport={"width": 1366, "height": 900},
+                        locale="pt-BR",
+                        accept_downloads=True,
+                        args=argumentos,
+                    )
             except Exception as erro:
                 if "Executable doesn't exist" in str(erro):
                     raise NavegadorAusente(
-                        "O navegador do portal precisa ser instalado. Use Opções → "
-                        "Instalar navegador do portal."
+                        f"O navegador do portal ({navegador}) precisa ser "
+                        "instalado. Use Opções → Instalar navegador do portal."
                     ) from erro
                 raise
             try:

@@ -38,7 +38,8 @@ CONFIG_PATH = DADOS / "config.json"
 LOG_DIR = DADOS / "logs"
 SAIDA_DIR = DADOS / "saida"
 PERFIL_DIR = DADOS / "perfil"
+PERFIL_FIREFOX_DIR = DADOS / "perfil_firefox"
 MUNICIPIOS_PATH = RECURSOS / "config" / "municipios.json"
 
-for _pasta in (DADOS, LOG_DIR, SAIDA_DIR, PERFIL_DIR):
+for _pasta in (DADOS, LOG_DIR, SAIDA_DIR, PERFIL_DIR, PERFIL_FIREFOX_DIR):
     _pasta.mkdir(parents=True, exist_ok=True)

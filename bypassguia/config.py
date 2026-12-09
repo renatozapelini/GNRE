@@ -14,6 +14,13 @@ PADRAO: dict[str, Any] = {
     "tentar_visivel_em_captcha": True,
     "exibir_somente_captcha": True,
     "navegador_fora_da_tela": True,
+    # Firefox: o Chromium corrompia a máscara do CNPJ no portal nacional
+    # (decisão do usuário em 2026-12-09). "chromium" volta pelo config.
+    "navegador_robo": "firefox",
+    # Portais estaduais (SP/ES/PR): o Chromium preenche os vue-multiselect
+    # do GR-PR sem os timeouts de estabilidade do Firefox (decisão do
+    # usuário em 2026-12-09). O site nacional continua no Firefox.
+    "navegador_robo_estadual": "chromium",
     "timeout_ms": 45000,
     "espera_portal_ms": 20000,
     "captcha_timeout_ms": 300000,

@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -13,7 +14,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-VERSAO = "3.6.5"
+VERSAO = "3.6.10"
 ATALHO = "Emissor de Guias"
 ATALHOS_ANTIGOS = ("Emissor GNRE",)
 PASTA_PROGRAMA = "GNRE"
@@ -74,8 +75,10 @@ o computador continua livre enquanto as guias são geradas.
 Se o portal pedir captcha, o programa avisa: use
 "Portal: mostrar navegador" no menu lateral para concluir aquela UF.
 
-Na primeira emissão por portal em cada máquina, use
-"Portal: instalar navegador" no menu lateral (download único, ~170 MB).
+Na primeira emissão por portal em cada máquina, o instalador já baixa os
+navegadores do robô: Firefox para o site nacional (~90 MB) e Chromium para
+os portais estaduais SP/ES/PR (~170 MB), download único. Se o download
+falhar, use "Portal: instalar navegador" no menu lateral.
 
 GO está em implantação e segue pela GNRE.
 
@@ -309,6 +312,96 @@ def _copiar_programa(origem: Path, destino: Path, limite: float = 90.0) -> None:
             time.sleep(1.5)
 
 
+def _navegadores_do_robo() -> list[str]:
+    """Navegadores do robô: Firefox (site nacional) e Chromium (SP/ES/PR)."""
+    dados: dict = {}
+    try:
+        robot = pasta_config() / "portal" / "config.json"
+        dados = json.loads(robot.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    escolhidos = [
+        str(dados.get("navegador_robo") or "firefox").strip().lower(),
+        str(dados.get("navegador_robo_estadual") or "chromium").strip().lower(),
+    ]
+    return list(dict.fromkeys(n for n in escolhidos if n in {"firefox", "chromium"}))
+
+
+def _garantir_navegador(programa: Path, registrar=print) -> None:
+    """Baixa o navegador do robô se ainda não estiver na máquina.
+
+    O robô abre o portal pelo Playwright; sem o navegador nada é emitido.
+    O instalador faz o download agora (uma única vez), em vez de deixar
+    para o usuário clicar em "Portal: instalar navegador".
+    """
+    driver = programa / "_internal" / "playwright" / "driver"
+    node = driver / "node.exe"
+    cli = driver / "package" / "cli.js"
+    if not node.is_file() or not cli.is_file():
+        registrar(
+            "AVISO: driver do navegador não encontrado no programa; "
+            "use 'Portal: instalar navegador' se o robô pedir o navegador."
+        )
+        return
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    destino = Path(base) / "ms-playwright"
+    revisoes: dict[str, str] = {}
+    try:
+        dados = json.loads((cli.parent / "browsers.json").read_text(encoding="utf-8"))
+        revisoes = {
+            str(navegador.get("name")): str(navegador.get("revision") or "")
+            for navegador in dados.get("browsers", [])
+        }
+    except (OSError, ValueError):
+        pass
+    ambiente = os.environ.copy()
+    ambiente["PLAYWRIGHT_BROWSERS_PATH"] = str(destino)
+    for nome in _navegadores_do_robo():
+        rotulo = "Firefox" if nome == "firefox" else "Chromium"
+        revisao = revisoes.get(nome)
+        if revisao and (destino / f"{nome}-{revisao}").is_dir():
+            registrar(f"Navegador do robô ({rotulo}) já instalado.")
+            continue
+        if not revisao and destino.is_dir() and any(destino.glob(f"{nome}-*")):
+            registrar(f"Navegador do robô ({rotulo}) já instalado.")
+            continue
+        registrar(f"Baixando o navegador do robô ({rotulo}, uma única vez)...")
+        tentativas = [["install", nome]]
+        if nome == "chromium":
+            tentativas.insert(0, ["install", "chromium", "--no-shell"])
+        processo = None
+        for argumentos in tentativas:
+            try:
+                processo = subprocess.run(
+                    [str(node), str(cli), *argumentos],
+                    capture_output=True,
+                    text=True,
+                    env=ambiente,
+                )
+            except OSError as erro:
+                registrar(
+                    f"AVISO: não consegui iniciar o download do navegador "
+                    f"({rotulo}): {erro}"
+                )
+                processo = None
+                break
+            if processo.returncode == 0:
+                break
+        if processo is not None and processo.returncode == 0:
+            registrar(f"Navegador do robô ({rotulo}) instalado.")
+            continue
+        detalhe = (
+            (processo.stderr or processo.stdout).strip().splitlines()
+            if processo is not None
+            else []
+        )
+        registrar(
+            f"AVISO: o navegador do robô ({rotulo}) não foi baixado"
+            + (f" ({detalhe[-1]})" if detalhe else "")
+            + ". Use 'Portal: instalar navegador' no menu lateral."
+        )
+
+
 def instalar(
     com_certificado: bool, registrar=print, pasta_guias: Path | None = None
 ) -> dict:
@@ -318,6 +411,7 @@ def instalar(
     destino_exe = programa / "GNRE.exe"
     _copiar_programa(origem_app, programa)
     registrar(f"Programa: {destino_exe}")
+    _garantir_navegador(programa, registrar)
 
     icone = programa / "gnre.ico"
     try:
@@ -871,8 +965,14 @@ def _atualizacao_silenciosa() -> int:
             _aguardar_processo(pid)
         fila.put(("aviso", "Copiando os arquivos da nova versão..."))
         linhas: list[str] = []
+
+        def registrar_linha(mensagem: str) -> None:
+            linhas.append(mensagem)
+            if "navegador" in mensagem.lower():
+                fila.put(("aviso", mensagem))
+
         try:
-            resultado = instalar(True, linhas.append)
+            resultado = instalar(True, registrar_linha)
         except Exception as erro:
             fila.put(("erro", (erro, linhas)))
         else:

@@ -1,9 +1,10 @@
 # -*- mode: python ; coding: utf-8 -*-
 """Empacota o emissor unificado como GNRE.exe (arquivo único, sem console).
 
-Inclui o robô dos portais estaduais (SP, ES e PR) com o driver do Playwright.
-O navegador Chromium é baixado uma única vez na máquina do usuário pelo menu
-"Portal: instalar navegador"; assim o executável continua leve.
+Inclui o robô dos portais (SP, ES, PR e site nacional) com o driver do Playwright.
+Os navegadores do robô (Firefox no site nacional, Chromium nos portais
+estaduais) são baixados uma única vez pelo instalador (ou pelo menu
+"Portal: instalar navegador"); assim o executável continua leve.
 """
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules

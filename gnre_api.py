@@ -1235,6 +1235,12 @@ class ClienteGNRE:
             break
 
         if resposta.status_code != 200:
+            if resposta.status_code in {502, 503, 504}:
+                raise ErroGNRE(
+                    "O site do GNRE está fora do ar "
+                    f"(HTTP {resposta.status_code} em {servico}). "
+                    "Tente de novo em alguns minutos."
+                )
             raise ErroGNRE(
                 f"{servico} retornou HTTP {resposta.status_code}: "
                 f"{resposta.text[:500] or 'sem corpo'}"
@@ -2677,8 +2683,6 @@ def emitir_guia(
             ultimo_registro = time.monotonic()
             ultimo_codigo = ""
             tentativa = 0
-            reenvios_404 = 0
-            recibos_404: set[str] = set()
             while time.monotonic() < prazo_final:
                 tentativa += 1
                 codigo = consulta["situacao"]["codigo"]
@@ -2690,71 +2694,20 @@ def emitir_guia(
                             "Processamento interrompido (603). "
                             + _erro_603(resultado.numero_recibo, favorecida, cert.cnpj)
                         )
-                    # 404 = o portal falhou ao processar o lote e pede reenvio
-                    # explícito. O portal deduplica por CT-e: se o reenvio devolver
-                    # o mesmo recibo, não existe lote novo e a guia não vai sair.
+                    # 404 = o portal não processou o lote. Reenviar devolve o
+                    # mesmo recibo (dedup por CT-e) e a guia não sai; o painel
+                    # aciona o robô do site na hora (decisão do usuário 2026-12-09).
                     if codigo == "404":
-                        if resultado.numero_recibo in recibos_404:
-                            resultado.situacao = consulta["situacao"]
-                            resultado.guias = consulta["guias"]
-                            resultado.falha_origem = "portal"
-                            raise ErroGNRE(
-                                "PORTAL GNRE: o portal mantém o lote (recibo "
-                                f"{resultado.numero_recibo}) com erro de "
-                                f"processamento (404: {consulta['situacao']['descricao']}) "
-                                "mesmo após o reenvio; o reenvio devolve esse mesmo "
-                                "recibo e ainda não há guia gerada. Isso é do "
-                                "processamento do portal, não do certificado. O app "
-                                "segue no painel Guias em acompanhamento: reenvia o "
-                                "lote e consulta por até 4 horas, e entrega o PDF "
-                                "sozinho se o portal liberar. Se o erro persistir, "
-                                "emita pelo site do GNRE ou peça a liberação desse "
-                                f"lote ao portal (UF {favorecida})."
-                            )
-                        if reenvios_404 < 2:
-                            recibos_404.add(resultado.numero_recibo)
-                            reenvios_404 += 1
-                            registrar(
-                                "O portal não processou o lote (404: "
-                                f"{consulta['situacao']['descricao']}); reenviando "
-                                f"automaticamente ({reenvios_404}/2)..."
-                            )
-                            time.sleep(5)
-                            recepcao = cliente.recepcionar_lote(lote_xml)
-                            resultado.numero_recibo = recepcao["numero_recibo"]
-                            if ao_receber is not None:
-                                ao_receber(resultado.numero_recibo)
-                            resultado.retorno_path = _salvar(
-                                config.pasta_temporarios / f"{base}_recepcao.xml",
-                                recepcao["xml"],
-                            )
-                            registrar(
-                                f"Lote reenviado. Recibo {resultado.numero_recibo} "
-                                f"({recepcao['situacao']['codigo']}: "
-                                f"{recepcao['situacao']['descricao']})."
-                            )
-                            consulta = {
-                                "situacao": {
-                                    "codigo": "",
-                                    "descricao": "aguardando processamento",
-                                },
-                                "guias": [],
-                                "pdf": None,
-                            }
-                            resultado.situacao = recepcao["situacao"]
-                            resultado.guias = []
-                            ultimo_codigo = ""
-                            continue
                         resultado.situacao = consulta["situacao"]
                         resultado.guias = consulta["guias"]
                         resultado.falha_origem = "portal"
                         raise ErroGNRE(
-                            "PORTAL GNRE: o portal descartou o lote (404: "
-                            f"{consulta['situacao']['descricao']}) mesmo após o "
-                            "reenvio automático. Isso é do portal, não do "
-                            "certificado. O app segue acompanhando o recibo no "
-                            "painel Guias em acompanhamento; se não liberar, emita "
-                            "pelo site do GNRE."
+                            "PORTAL GNRE: o portal não processou o lote (recibo "
+                            f"{resultado.numero_recibo}) — 404: "
+                            f"{consulta['situacao']['descricao']}. Nenhuma guia foi "
+                            "gerada. Isso é do portal, não do certificado. O app "
+                            "emite pelo site do GNRE automaticamente no painel "
+                            "Guias em acompanhamento e entrega o PDF sozinho."
                         )
                     raise ErroGNRE(
                         f"Processamento interrompido ({codigo}: {consulta['situacao']['descricao']})."

@@ -21,6 +21,7 @@ from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import urljoin
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from ..models import Guia, somente_digitos
@@ -329,7 +330,20 @@ class AdapterPortalGNRE(BaseAdapter):
                 marcas.append((rotulo, time.monotonic()))
 
         url = self._opcao("url", URL_PADRAO)
-        page.goto(url, wait_until="domcontentloaded", timeout=90000)
+        try:
+            resposta_site = page.goto(
+                url, wait_until="domcontentloaded", timeout=90000
+            )
+        except PlaywrightError as erro:
+            raise FalhaPortal(
+                "O site do GNRE está fora do ar (sem resposta do "
+                f"{url}): {erro}. Tente de novo em alguns minutos."
+            ) from erro
+        if resposta_site is not None and resposta_site.status >= 500:
+            raise FalhaPortal(
+                "O site do GNRE está fora do ar "
+                f"(HTTP {resposta_site.status}). Tente de novo em alguns minutos."
+            )
         self.esperar(page, "#ufFavorecida", timeout=30000)
         try:
             page.evaluate(
@@ -558,6 +572,11 @@ class AdapterPortalGNRE(BaseAdapter):
         resposta = page.request.get(url_pdf, timeout=60000)
         if not resposta.ok:
             self.diagnostico(page, "download_pdf")
+            if resposta.status >= 500:
+                raise FalhaPortal(
+                    "O site do GNRE está fora do ar no download do PDF "
+                    f"(HTTP {resposta.status}). Tente de novo em alguns minutos."
+                )
             raise FalhaPortal(
                 f"{self.uf}: o download do PDF falhou (HTTP {resposta.status})."
             )

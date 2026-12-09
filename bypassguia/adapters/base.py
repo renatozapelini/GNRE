@@ -390,7 +390,13 @@ class BaseAdapter:
             )
             sessao.detach()
         except Exception:
-            pass
+            # Firefox não tem CDP: centraliza pela API do Windows.
+            try:
+                from ..janela import centralizar
+
+                centralizar(trazer_frente=False)
+            except Exception:
+                pass
         try:
             page.bring_to_front()
         except Exception:
@@ -452,7 +458,13 @@ class BaseAdapter:
             )
             sessao.detach()
         except Exception:
-            pass
+            # Firefox não tem CDP: devolve a janela para fora da tela.
+            try:
+                from ..janela import mover_para_fora
+
+                mover_para_fora(espera=1.0)
+            except Exception:
+                pass
 
     def aguardar_captcha(
         self,
