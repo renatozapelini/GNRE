@@ -99,6 +99,7 @@ class AdapterSP(BaseAdapter):
     uf = "SP"
     nome = "DARE ICMS - GNRE em Lote (XML)"
     URL = "https://www4.fazenda.sp.gov.br/DareICMS/GnreLote"
+    oculto_headless = True
 
     def emitir(self, page: Page, guia: Guia) -> Resultado:
         cfg = self.config.get("ufs", {}).get("SP", {}) or {}

@@ -13,7 +13,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-VERSAO = "3.4.0"
+VERSAO = "3.6.5"
 ATALHO = "Emissor de Guias"
 ATALHOS_ANTIGOS = ("Emissor GNRE",)
 PASTA_PROGRAMA = "GNRE"
@@ -342,6 +342,43 @@ def instalar(
         registrar(f"Configuração criada: {config}")
     else:
         registrar(f"Configuração preservada: {config}")
+    # As regras das UFs são dados do programa: atualiza as cópias antigas para
+    # os códigos de campo extra/detalhamento corretos (guarda a anterior).
+    app_embutido = pasta_app_embutida()
+    regras_origem = next(
+        (
+            candidato
+            for candidato in (
+                app_embutido / "regras_uf.json",
+                app_embutido / "_internal" / "regras_uf.json",
+            )
+            if candidato.is_file()
+        ),
+        None,
+    )
+    regras_destino = dados / "regras_uf.json"
+    if regras_origem is not None:
+        try:
+            novo = regras_origem.read_text(encoding="utf-8")
+            antigo = (
+                regras_destino.read_text(encoding="utf-8")
+                if regras_destino.is_file()
+                else None
+            )
+        except OSError as erro:
+            registrar(f"AVISO: não consegui conferir as regras das UFs ({erro}).")
+        else:
+            if antigo == novo:
+                registrar(f"Regras das UFs já atualizadas: {regras_destino}")
+            else:
+                if antigo is not None:
+                    try:
+                        shutil.copy2(regras_destino, dados / "regras_uf.json.bak")
+                        registrar("Backup da versão anterior: regras_uf.json.bak")
+                    except OSError:
+                        pass
+                shutil.copy2(regras_origem, regras_destino)
+                registrar(f"Regras das UFs atualizadas: {regras_destino}")
     if pasta_guias is not None:
         destino_pdf = Path(pasta_guias).expanduser()
         try:

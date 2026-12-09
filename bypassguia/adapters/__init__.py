@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .base import BaseAdapter, CaptchaRequerido, DivergenciaGuia, FalhaPortal, Resultado
 from .es import AdapterES
+from .gnre_site import AdapterPortalGNRE
 from .pr import AdapterPR
 from .sp import AdapterSP
 
@@ -24,6 +25,11 @@ def adapter_para(uf: str, config: dict, log=None) -> BaseAdapter:
     return classe(config, log=log)
 
 
+def adapter_portal_gnre(uf: str, config: dict, log=None) -> BaseAdapter:
+    """Robô do site nacional do GNRE (serve qualquer UF)."""
+    return AdapterPortalGNRE(config, log=log, uf=uf)
+
+
 __all__ = [
     "ADAPTERS",
     "UFS_ATENDIDAS",
@@ -33,4 +39,5 @@ __all__ = [
     "FalhaPortal",
     "Resultado",
     "adapter_para",
+    "adapter_portal_gnre",
 ]

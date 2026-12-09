@@ -12,9 +12,18 @@ PADRAO: dict[str, Any] = {
     "modo_visivel": False,
     "abrir_pdf": True,
     "tentar_visivel_em_captcha": True,
+    "exibir_somente_captcha": True,
+    "navegador_fora_da_tela": True,
     "timeout_ms": 45000,
     "espera_portal_ms": 20000,
     "captcha_timeout_ms": 300000,
+    # Site nacional do GNRE: atende qualquer UF (fallback do WS).
+    # Ajustes de uma UF específica entram em "ufs.<UF>" e sobrepõem este bloco.
+    "portal_gnre": {
+        "url": "https://www.gnre.pe.gov.br:444/gnre/v/guia/index",
+        "receita": "100030",
+        "tipo_doc_origem": "07",
+    },
     "ufs": {
         "SP": {
             "ativo": True,
@@ -49,6 +58,11 @@ PADRAO: dict[str, Any] = {
             "menu_texto": "OUTRAS RECEITAS DO TESOURO ESTADUAL",
             "receita_codigo": "",
             "receita_texto": "TRANSPORTE",
+        },
+        "RS": {
+            "ativo": True,
+            "receita": "100030",
+            "tipo_doc_origem": "07",
         },
     },
 }

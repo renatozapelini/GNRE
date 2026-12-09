@@ -171,6 +171,7 @@ def registros_locais(
     """Lê o índice do WS e as guias dos portais e monta os registros mínimos."""
     registros: list[dict] = []
     xmls = xmls_por_cte(Path(dados_dir))
+    vistos_indice: set[tuple[str, str, str]] = set()
     indice_path = Path(indice_path) if indice_path else None
     if indice_path is not None:
         try:
@@ -191,7 +192,7 @@ def registros_locais(
                 if not uf or not data or valor <= 0:
                     continue
                 chave = str(item.get("chave") or "")
-                cte = _cte_da_chave(chave)
+                cte = _cte_da_chave(chave) or str(item.get("cte") or "")
                 if item.get("valor_mercadoria"):
                     mercadoria = _numero(item.get("valor_mercadoria"))
                     valor_cte = _numero(item.get("valor_cte"))
@@ -218,6 +219,7 @@ def registros_locais(
                         "computador": computador,
                     }
                 )
+                vistos_indice.add((uf, cte, str(data)[:10]))
 
     portal_path = Path(dados_dir) / "portal" / "emitidas.json"
     try:
@@ -234,6 +236,8 @@ def registros_locais(
             if not uf or not data or valor <= 0:
                 continue
             cte = str(item.get("cte") or "")
+            if (uf, cte, str(data)[:10]) in vistos_indice:
+                continue
             if item.get("valor_mercadoria"):
                 mercadoria = _numero(item.get("valor_mercadoria"))
                 valor_cte = _numero(item.get("valor_cte"))

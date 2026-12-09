@@ -21,7 +21,7 @@ import ttkbootstrap as ttkb
 from ttkbootstrap.style import ThemeDefinition
 
 from calendario import vencimento_padrao
-from certificado import carregar_certificado
+from certificado import carregar_certificado, limpar_sobras
 from consulta_cte import DistribuicaoCTe
 from edocs import (
     URL_PADRAO as EDOCS_URL,
@@ -34,7 +34,9 @@ from edocs import (
 from gnre_api import (
     ClienteGNRE,
     ConfigGNRE,
+    ErroIndiceCorrompido,
     ResultadoEmissao,
+    atualizar_indice_guias,
     baixar_pdf_recibo,
     carregar_config,
     certificados_guardados,
@@ -43,6 +45,7 @@ from gnre_api import (
     disponibilidade_uf,
     emitir_guia,
     guias_pagaveis,
+    ler_indice_guias,
     numero_do_documento,
     reenviar_lote,
     resolver_contribuinte,
@@ -50,7 +53,7 @@ from gnre_api import (
     senha_guardada,
     usar_certificado,
 )
-from leitor_cte import DadosCTe, ler_cte_xml, validar_chave
+from leitor_cte import DadosCTe, ler_cte_xml, somente_digitos, validar_chave
 import relatorio_online
 from versao import NOME, VERSAO
 
@@ -306,6 +309,8 @@ class Acompanhamento:
     """Segue um recibo no portal até a guia sair; a interface é o PainelGuias."""
 
     _por_recibo: dict[str, "Acompanhamento"] = {}
+    # O Chromium do robô usa um perfil único: só um robô do site por vez.
+    _site_lock = threading.Lock()
 
     def __init__(self, app: "AppGNRE", resultado: ResultadoEmissao):
         self.app = app
@@ -316,16 +321,26 @@ class Acompanhamento:
         self.pronta = False
         self.falhou = False
         self.destino: Path | None = None
-        self.inicio = time.monotonic()
+        # O prazo do robô do site (30 s) conta desde o clique em Emitir, não
+        # desde a criação do painel: a emissão já gastou aguardar_segundos.
+        self.inicio = float(
+            getattr(resultado, "_inicio_emissao", 0) or time.monotonic()
+        )
         self.fila: queue.Queue = queue.Queue()
         self.rotulo = self._rotulo_cte()
         self.status = "Lote recebido. Consultando o portal..."
         self._aviso_404 = False
         self._codigo_portal = "404"
+        # Se a emissão já tentou o site antes de cair no painel, não repete.
+        self._fallback_feito = bool(getattr(resultado, "_site_tentado", False))
         self._lote_xml = resultado.lote_xml or ""
         self._proximo_reenvio = time.monotonic()
         self._espera_reenvio = 600
         self._reenvios_404 = 0
+        self._cliente = None
+        self._cliente_cert_path = ""
+        self._cliente_alt = None
+        self._cliente_alt_path = ""
         self.uf = (
             resultado.dados.uf_favorecida if resultado.dados is not None else ""
         ) or ""
@@ -405,7 +420,217 @@ class Acompanhamento:
             self._uf_indisponivel = False
         return travada
 
+    def _fallback_site(self, codigo: str) -> bool:
+        """Emite pelo site nacional do GNRE quando o lote do WS não sai."""
+        if self._fallback_feito or self.ambiente != "1":
+            return False
+        if not Acompanhamento._site_lock.acquire(blocking=False):
+            # Outro recibo já está no robô; tenta de novo no próximo ciclo.
+            return False
+        try:
+            return self._fallback_site_agora(codigo)
+        finally:
+            Acompanhamento._site_lock.release()
+
+    def _fallback_site_agora(self, codigo: str) -> bool:
+        if self._fallback_feito or self.ambiente != "1":
+            return False
+        dados = self.resultado.dados
+        caminho = getattr(dados, "caminho", "") if dados is not None else ""
+        if not caminho or self.app is None:
+            return False
+        self._fallback_feito = True
+        resumo = self.resultado.resumo_lote or {}
+        # Antes de emitir no site, confere o recibo de novo: se o lote do WS
+        # concluiu nesse meio-tempo, a guia já existe e o site duplicaria.
+        try:
+            ultima = baixar_pdf_recibo(
+                self.recibo,
+                config=self.app.config,
+                ambiente=self.ambiente,
+                gerar_local=False,
+                conferir=False,
+                cliente=self._cliente_alt,
+            )
+        except Exception:
+            ultima = None
+        if ultima is not None and ultima.pdf_path:
+            self._fallback_feito = False
+            self.fila.put(
+                (
+                    "aviso",
+                    "O lote concluiu enquanto o site era preparado; usando a "
+                    "guia do portal, sem emitir de novo pelo site.",
+                )
+            )
+            return False
+        vencimento = resumo.get("data_vencimento") or (
+            getattr(dados, "data_vencimento", None) if dados is not None else None
+        )
+        self.fila.put(
+            (
+                "aviso",
+                f"Lote travado no portal ({codigo or 'sem retorno'}); emitindo "
+                "pelo site do GNRE agora para entregar a guia o quanto antes.",
+            )
+        )
+        try:
+            site = self.app._emitir_pelo_site(
+                caminho,
+                dados,
+                vencimento=vencimento,
+                pagamento=resumo.get("data_pagamento"),
+            )
+        except Exception as erro:
+            self.fila.put(
+                (
+                    "aviso",
+                    f"O site do GNRE falhou ({erro}); sigo monitorando o lote.",
+                )
+            )
+            return False
+        if site is not None and site.sucesso and site.pdf_path:
+            site.pdf_local = False
+            site.numero_recibo = None
+            self.resultado = site
+            self.ativo = False
+            self.encerrar()
+            self.fila.put(("pdf", site.pdf_path))
+            return True
+        detalhe = (
+            " | ".join(site.mensagens) if site is not None else "robô indisponível"
+        )
+        self.fila.put(
+            (
+                "aviso",
+                f"O site do GNRE não concluiu ({detalhe}); sigo monitorando o lote.",
+            )
+        )
+        return False
+
+    def _pdf_do_historico(self) -> Path | None:
+        """PDF já registrado no histórico para este CT-e, se existir."""
+        dados = self.resultado.dados
+        chave = getattr(dados, "chave", "") if dados is not None else ""
+        if not chave or self.app is None:
+            return None
+        item = self.app._item_do_indice(chave)
+        pdf = item.get("pdf") if item is not None else None
+        if pdf and Path(str(pdf)).exists():
+            return Path(str(pdf))
+        return None
+
+    def _cliente_para(self, config):
+        """Sessão mTLS reaproveitada nas consultas do painel."""
+        if (
+            self._cliente is not None
+            and self._cliente_cert_path == str(config.caminho_pfx)
+        ):
+            return self._cliente
+        self._fechar_cliente()
+        try:
+            certificado = carregar_certificado(config.caminho_pfx, config.senha)
+            cliente = ClienteGNRE(
+                certificado,
+                ambiente=self.ambiente,
+                timeout=config.timeout,
+                verificar_ssl=config.verificar_ssl,
+                log=lambda mensagem: self.fila.put(("log", mensagem)),
+            ).__enter__()
+        except Exception as erro:
+            self.fila.put(
+                (
+                    "aviso",
+                    f"Não foi possível reaproveitar a sessão segura ({erro}); "
+                    "consultando com uma sessão nova.",
+                )
+            )
+            self._cliente = None
+            self._cliente_cert_path = ""
+            return None
+        self._cliente = cliente
+        self._cliente_cert_path = str(config.caminho_pfx)
+        return cliente
+
+    def _fechar_cliente(self) -> None:
+        cliente, self._cliente = self._cliente, None
+        self._cliente_cert_path = ""
+        alternativo, self._cliente_alt = self._cliente_alt, None
+        self._cliente_alt_path = ""
+        for sessao in (cliente, alternativo):
+            if sessao is not None:
+                sessao.__exit__(None, None, None)
+
+    def _trocar_certificado_do_recibo(self, config, municipio):
+        """603: consulta o recibo com os outros certificados, sem reenviar lote."""
+        try:
+            guardados = certificados_guardados(CONFIG_PATH)
+        except Exception:
+            return None
+        atual = str(getattr(config, "caminho_pfx", "") or "").lower()
+        for item in guardados:
+            caminho = str(item.get("pfx_path") or "")
+            if (
+                not caminho
+                or caminho.lower() == atual
+                or caminho == self._cliente_alt_path
+            ):
+                continue
+            try:
+                certificado = carregar_certificado(
+                    caminho, senha_guardada(CONFIG_PATH, item["indice"])
+                )
+                cliente = ClienteGNRE(
+                    certificado,
+                    ambiente=self.ambiente,
+                    timeout=config.timeout,
+                    verificar_ssl=config.verificar_ssl,
+                    log=lambda mensagem: self.fila.put(("log", mensagem)),
+                ).__enter__()
+            except Exception as erro:
+                self.fila.put(
+                    (
+                        "aviso",
+                        f"Certificado {item.get('nome')} indisponível para "
+                        f"consultar o recibo ({erro}).",
+                    )
+                )
+                continue
+            try:
+                alternativa = baixar_pdf_recibo(
+                    self.recibo,
+                    config=config,
+                    ambiente=self.ambiente,
+                    municipio_nome=municipio,
+                    gerar_local=True,
+                    cliente=cliente,
+                )
+            except Exception:
+                cliente.__exit__(None, None, None)
+                continue
+            codigo = str((alternativa.situacao or {}).get("codigo") or "")
+            if codigo == "603":
+                cliente.__exit__(None, None, None)
+                continue
+            self._cliente_alt = cliente
+            self._cliente_alt_path = caminho
+            self.fila.put(
+                (
+                    "aviso",
+                    f"O recibo {self.recibo} pertence ao certificado "
+                    f"{item.get('nome')}; consultando por ele, sem reenviar nada.",
+                )
+            )
+            return alternativa
+        return None
+
     def _trabalhar(self) -> None:
+        try:
+            self._acompanhar()
+        finally:
+            self._fechar_cliente()
+
+    def _acompanhar(self) -> None:
         resumo = self.resultado.resumo_lote or {}
         esperado = {
             "valor_esperado": resumo.get("valor"),
@@ -459,6 +684,7 @@ class Acompanhamento:
                     ambiente=self.ambiente,
                     municipio_nome=municipio,
                     gerar_local=True,
+                    cliente=self._cliente_alt or self._cliente_para(config),
                 )
             except Exception as erro:
                 self.fila.put(
@@ -467,6 +693,12 @@ class Acompanhamento:
                 continue
             situacao = recuperacao.situacao or {}
             codigo = str(situacao.get("codigo") or "")
+            if codigo == "603" and self._cliente_alt is None:
+                alternativa = self._trocar_certificado_do_recibo(config, municipio)
+                if alternativa is not None:
+                    recuperacao = alternativa
+                    situacao = recuperacao.situacao or {}
+                    codigo = str(situacao.get("codigo") or "")
             descricao = situacao.get("descricao") or ""
             self.fila.put(("situacao", (codigo, descricao)))
             if recuperacao.pdf_path:
@@ -492,6 +724,8 @@ class Acompanhamento:
                 self.fila.put(("pdf", recuperacao.pdf_path))
                 return
             if codigo == "402" and not guias_pagaveis(recuperacao.guias):
+                if self._fallback_site(codigo):
+                    return
                 self.ativo = False
                 self.fila.put(
                     (
@@ -503,9 +737,23 @@ class Acompanhamento:
                 )
                 return
             if codigo in {"404", "403"} and not guias_pagaveis(recuperacao.guias):
+                # 404 de CT-e que já tem guia no histórico: entrega o PDF na
+                # hora (o portal deduplica o lote e nunca vai soltar esse recibo).
+                if (
+                    codigo == "404"
+                    and self._pdf_do_historico() is not None
+                    and self._fallback_site(codigo)
+                ):
+                    return
                 # 404 e 403 sem guia são falhas do processamento do portal
-                # (não do certificado). Reenviar o mesmo lote é seguro: o
-                # portal deduplica por CT-e e não cria guia duplicada.
+                # (não do certificado). Antes de reenviar o lote, o site
+                # nacional do GNRE é tentado: entrega a guia bem mais rápido.
+                # O 404 ganha 2 minutos de carência (pode ser passageiro).
+                if codigo == "403" or (
+                    codigo == "404" and time.monotonic() - self.inicio >= 120
+                ):
+                    if self._fallback_site(codigo):
+                        return
                 self._codigo_portal = codigo
                 if not self._aviso_404:
                     self._aviso_404 = True
@@ -622,15 +870,33 @@ class Acompanhamento:
                     )
                 intervalo = 60
                 continue
+            # WS sem resposta: cai no robô do site em 30 s para qualquer UF.
+            # O robô preenche oculto e só abre a janela no reCAPTCHA.
+            limite_site = 30
+            if (
+                codigo in {"100", "400", "401"}
+                and time.monotonic() - self.inicio >= limite_site
+                and self._fallback_site(codigo)
+            ):
+                return
+            if codigo in {"100", "400", "401"}:
+                # Enquanto o lote está pendente, a próxima consulta é no alvo
+                # dos 30 s; o ciclo de 60 s empurraria o robô para ~62 s.
+                restante = limite_site - (time.monotonic() - self.inicio)
+                intervalo = max(1, int(restante) + 1) if restante > 0 else 60
+            else:
+                intervalo = 60
             if codigo == "603":
+                # 603 é do certificado, não do lote: emitir pelo site aqui
+                # poderia duplicar a guia de um lote que ainda está vivo.
                 self.fila.put(
                     (
                         "aviso",
-                        "O recibo pertence ao certificado que o criou. Use o mesmo "
-                        "certificado da emissão para buscar a guia.",
+                        "O recibo pertence ao certificado que o criou e nenhum "
+                        "certificado guardado conseguiu consultá-lo. Nada foi "
+                        "reenviado; confira o certificado ativo.",
                     )
                 )
-            intervalo = 60
         if self.ativo:
             self.ativo = False
             if self._uf_indisponivel:
@@ -1302,15 +1568,18 @@ def carregar_historico(
 
     indice = ler(config.indice_guias) if config else None
     xmls_cte = relatorio_online.xmls_por_cte(DADOS_DIR)
+    chaves_no_indice: set[tuple[str, str]] = set()
     if isinstance(indice, dict):
-        for item in indice.values():
+        for chave_indice, item in indice.items():
             if not isinstance(item, dict):
                 continue
             if str(item.get("ambiente") or "1") != "1":
                 continue
             chave = str(item.get("chave") or "")
             uf = str(item.get("uf") or "")
-            cte = numero_do_documento(chave) if chave else ""
+            cte = (
+                numero_do_documento(chave) if chave else str(item.get("cte") or "")
+            )
             if item.get("valor_mercadoria"):
                 mercadoria = _numero_do_historico(item.get("valor_mercadoria"))
                 valor_cte_num = _numero_do_historico(item.get("valor_cte"))
@@ -1337,8 +1606,11 @@ def carregar_historico(
                     "valor_cte_num": valor_cte_num,
                     "documento": documento,
                     "pdf": pdf_do_item(uf, cte, str(item.get("pdf") or "")),
+                    "origem_hist": "indice",
+                    "chave_indice": chave_indice,
                 }
             )
+            chaves_no_indice.add((uf, cte))
 
     portal = ler(DADOS_DIR / "portal" / "emitidas.json")
     if isinstance(portal, list):
@@ -1347,6 +1619,8 @@ def carregar_historico(
                 continue
             uf = str(item.get("uf") or "")
             cte = str(item.get("cte") or "")
+            if (uf, cte) in chaves_no_indice:
+                continue
             identificador = str(item.get("identificador") or "")
             if len(identificador) > 34:
                 identificador = identificador[:31] + "..."
@@ -1373,6 +1647,13 @@ def carregar_historico(
                     "valor_cte_num": valor_cte_num,
                     "documento": identificador,
                     "pdf": pdf_do_item(uf, cte, str(item.get("pdf") or "")),
+                    "origem_hist": "portal",
+                    "portal_registro": {
+                        "data_hora": str(item.get("data_hora") or ""),
+                        "uf": uf,
+                        "cte": cte,
+                        "identificador": str(item.get("identificador") or ""),
+                    },
                 }
             )
 
@@ -1524,6 +1805,18 @@ class JanelaHistorico(Janela):
             text="Atualizar",
             bootstyle="secondary",
             command=self._carregar,
+        ).pack(side="left", padx=(8, 0))
+        ttkb.Button(
+            botoes,
+            text="Incluir guia",
+            bootstyle="secondary",
+            command=self._incluir,
+        ).pack(side="left", padx=(8, 0))
+        ttkb.Button(
+            botoes,
+            text="Excluir guia",
+            bootstyle="secondary",
+            command=self._excluir,
         ).pack(side="left", padx=(8, 0))
 
         self.lista.bind("<Double-1>", lambda _evento: self._abrir())
@@ -1716,6 +2009,278 @@ class JanelaHistorico(Janela):
     def _selecionada(self) -> dict | None:
         selecao = self.lista.selection()
         return self._linhas.get(selecao[0]) if selecao else None
+
+    def _excluir(self) -> None:
+        linha = self._selecionada()
+        if linha is None:
+            messagebox.showinfo(
+                "Histórico", "Selecione uma guia na lista.", parent=self
+            )
+            return
+        descricao = (
+            f"{linha['uf'] or 'UF ?'} · CT-e {linha['cte'] or '?'} · "
+            f"{linha['valor'] or 'sem valor'}"
+        )
+        if not messagebox.askyesno(
+            "Excluir guia",
+            "Excluir esta guia do histórico e dos relatórios?\n\n"
+            f"{descricao}\n\n"
+            "A guia continua valendo no portal; a exclusão só apaga o registro "
+            "aqui. O CT-e deixa de ficar protegido contra uma nova emissão.",
+            parent=self,
+        ):
+            return
+        try:
+            if linha.get("origem_hist") == "portal":
+                removida = self._excluir_do_portal(
+                    dict(linha.get("portal_registro") or {})
+                )
+            else:
+                removida = self._excluir_do_indice(
+                    str(linha.get("chave_indice") or "")
+                )
+        except (OSError, ValueError, ErroIndiceCorrompido) as erro:
+            messagebox.showerror(
+                "Excluir guia",
+                f"Não foi possível excluir o registro: {erro}",
+                parent=self,
+            )
+            return
+        if not removida:
+            messagebox.showwarning(
+                "Excluir guia",
+                "O registro não foi encontrado no arquivo; atualize a lista.",
+                parent=self,
+            )
+            return
+        self.app._log(f"Histórico: guia {descricao} excluída.")
+        self._carregar()
+
+    def _excluir_do_indice(self, chave_indice: str) -> bool:
+        if not chave_indice or self.app.config is None:
+            return False
+        estado = {"removida": False}
+
+        def remover(indice: dict) -> bool:
+            if chave_indice not in indice:
+                return False
+            indice.pop(chave_indice, None)
+            estado["removida"] = True
+            return True
+
+        atualizar_indice_guias(self.app.config, remover, tolerante=True)
+        return estado["removida"]
+
+    @staticmethod
+    def _excluir_do_portal(alvo: dict) -> bool:
+        caminho = DADOS_DIR / "portal" / "emitidas.json"
+        if not caminho.exists():
+            return False
+        try:
+            dados = json.loads(caminho.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(dados, list):
+            return False
+
+        def bate(item) -> bool:
+            if not isinstance(item, dict):
+                return False
+            return (
+                str(item.get("data_hora") or "") == alvo.get("data_hora", "")
+                and str(item.get("uf") or "") == alvo.get("uf", "")
+                and str(item.get("cte") or "") == alvo.get("cte", "")
+                and (
+                    not alvo.get("identificador")
+                    or str(item.get("identificador") or "")
+                    == alvo.get("identificador")
+                )
+            )
+
+        restantes = [item for item in dados if not bate(item)]
+        if len(restantes) == len(dados):
+            return False
+        backup = caminho.with_name(caminho.name + ".bak")
+        try:
+            backup.write_text(
+                json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
+        caminho.write_text(
+            json.dumps(restantes, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return True
+
+    def _incluir(self) -> None:
+        janela = tk.Toplevel(self)
+        janela.title("Incluir guia no histórico")
+        janela.configure(bg=CARTAO)
+        janela.transient(self)
+        janela.resizable(False, False)
+        Quadro(janela, bg=ACENTO, height=3).pack(fill="x", side="top")
+        corpo = ttk.Frame(janela, padding=(16, 12))
+        corpo.pack(fill="both", expand=True)
+
+        variaveis: dict[str, tk.StringVar] = {}
+
+        def campo(nome: str) -> tk.StringVar:
+            variavel = tk.StringVar()
+            variaveis[nome] = variavel
+            return variavel
+
+        definicao = (
+            ("UF favorecida", "uf", 6),
+            ("CT-e", "cte", 12),
+            ("Chave do CT-e (44 dígitos, opcional)", "chave", 48),
+            ("Valor da guia (R$)", "valor", 14),
+            ("Recibo (opcional)", "recibo", 18),
+            ("Nº de controle (opcional)", "controle", 18),
+            ("Linha digitável (opcional)", "linha", 48),
+            ("Vencimento dd/mm/aaaa (opcional)", "vencimento", 12),
+        )
+        for posicao, (rotulo, nome, largura) in enumerate(definicao):
+            ttk.Label(corpo, text=rotulo, style="Legenda.TLabel").grid(
+                row=posicao, column=0, sticky="w", pady=3
+            )
+            ttk.Entry(
+                corpo,
+                textvariable=campo(nome),
+                width=largura,
+                style="Campo.TEntry",
+            ).grid(row=posicao, column=1, sticky="w", padx=(8, 0), pady=3)
+
+        linha_pdf = len(definicao)
+        ttk.Label(corpo, text="PDF da guia (opcional)", style="Legenda.TLabel").grid(
+            row=linha_pdf, column=0, sticky="w", pady=3
+        )
+        caixa_pdf = ttk.Frame(corpo)
+        caixa_pdf.grid(row=linha_pdf, column=1, sticky="w", padx=(8, 0), pady=3)
+        ttk.Entry(
+            caixa_pdf,
+            textvariable=campo("pdf"),
+            width=44,
+            style="Campo.TEntry",
+        ).pack(side="left")
+
+        def procurar_pdf() -> None:
+            escolhido = filedialog.askopenfilename(
+                parent=janela,
+                title="PDF da guia",
+                initialdir=str(self.app._pasta_guias()),
+                filetypes=[("PDF", "*.pdf")],
+            )
+            if escolhido:
+                variaveis["pdf"].set(escolhido)
+
+        ttk.Button(
+            caixa_pdf, text="Procurar", style="Acao.TButton", command=procurar_pdf
+        ).pack(side="left", padx=(6, 0))
+
+        def salvar() -> None:
+            uf = variaveis["uf"].get().strip().upper()
+            cte = somente_digitos(variaveis["cte"].get())
+            chave = somente_digitos(variaveis["chave"].get())
+            valor = _numero_do_historico(variaveis["valor"].get())
+            try:
+                vencimento = self._data_entrada(variaveis["vencimento"].get())
+            except ValueError:
+                messagebox.showwarning(
+                    "Incluir guia",
+                    "Vencimento inválido; use dd/mm/aaaa (ou deixe em branco).",
+                    parent=janela,
+                )
+                return
+            if len(uf) != 2 or not uf.isalpha():
+                messagebox.showwarning(
+                    "Incluir guia", "Informe a UF com duas letras.", parent=janela
+                )
+                return
+            if not cte:
+                messagebox.showwarning(
+                    "Incluir guia", "Informe o número do CT-e.", parent=janela
+                )
+                return
+            if valor <= 0:
+                messagebox.showwarning(
+                    "Incluir guia", "Informe o valor da guia.", parent=janela
+                )
+                return
+            if chave and len(chave) != 44:
+                messagebox.showwarning(
+                    "Incluir guia",
+                    "A chave do CT-e precisa ter 44 dígitos.",
+                    parent=janela,
+                )
+                return
+            item = {
+                "chave": chave,
+                "ambiente": "1",
+                "uf": uf,
+                "cte": cte,
+                "valor": f"{valor:.2f}",
+                "recibo": somente_digitos(variaveis["recibo"].get()),
+                "numero_controle": somente_digitos(variaveis["controle"].get()),
+                "linha_digitavel": somente_digitos(variaveis["linha"].get()),
+                "data_vencimento": vencimento,
+                "pdf": variaveis["pdf"].get().strip(),
+                "manual": True,
+                "origem": "manual",
+                "emitida_em": datetime.now().isoformat(timespec="seconds"),
+            }
+            item = {campo_nome: valor_item for campo_nome, valor_item in item.items() if valor_item}
+            chave_indice = (
+                f"1:{chave}"
+                if chave
+                else f"1:manual-{datetime.now().strftime('%Y%m%d%H%M%S')}-{cte}"
+            )
+            estado = {"existia": False}
+
+            def adicionar(indice: dict) -> bool:
+                if chave and f"1:{chave}" in indice:
+                    estado["existia"] = True
+                    return False
+                indice[chave_indice] = item
+                return True
+
+            try:
+                atualizar_indice_guias(self.app.config, adicionar, tolerante=True)
+            except (OSError, ValueError, ErroIndiceCorrompido) as erro:
+                messagebox.showerror(
+                    "Incluir guia",
+                    f"Não foi possível gravar a guia: {erro}",
+                    parent=janela,
+                )
+                return
+            if estado["existia"]:
+                messagebox.showwarning(
+                    "Incluir guia",
+                    "Já existe uma guia registrada para esta chave de CT-e.",
+                    parent=janela,
+                )
+                return
+            self.app._log(
+                f"Histórico: guia {uf} CT-e {cte} "
+                f"({_formatar_moeda(valor)}) incluída manualmente."
+            )
+            janela.destroy()
+            self._carregar()
+
+        rodape = ttk.Frame(corpo)
+        rodape.grid(row=linha_pdf + 1, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttkb.Button(
+            rodape, text="Cancelar", bootstyle="secondary", command=janela.destroy
+        ).pack(side="right")
+        ttk.Button(
+            rodape, text="Salvar", style="Acao.TButton", command=salvar
+        ).pack(side="right", padx=(0, 8))
+        janela.bind("<Escape>", lambda _evento: janela.destroy())
+        janela.bind("<Return>", lambda _evento: salvar())
+        janela.update_idletasks()
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - janela.winfo_width()) // 2)
+        y = self.winfo_rooty() + 80
+        janela.geometry(f"+{x}+{y}")
+        janela.grab_set()
 
     def _abrir(self) -> None:
         linha = self._selecionada()
@@ -4709,9 +5274,66 @@ class AppGNRE:
 
         Cada troca envia um lote novo (o portal cria outro recibo); se o recibo
         já tiver guia no outro certificado, a tentativa só consulta e imprime,
-        sem gerar guia em duplicidade.
+        sem gerar guia em duplicidade. Antes de qualquer envio, o histórico do
+        app é conferido: CT-e com guia registrada nunca volta ao WS.
         """
         registrar = lambda mensagem: self.fila.put(("log", mensagem))
+
+        # Trava de duplicidade: o portal deduplica por CT-e, então reenviar um
+        # CT-e que já tem guia (inclusive emitida pelo site) devolve o mesmo
+        # recibo em 404 para sempre. Aqui a guia existente é entregue direto.
+        try:
+            dados_hist = ler_cte_xml(caminho)
+        except Exception:
+            dados_hist = None
+        if dados_hist is not None and dados_hist.chave:
+            try:
+                item = self._item_do_indice(dados_hist.chave, tolerante=False)
+            except ErroIndiceCorrompido as erro:
+                registrar(f"ERRO: {erro}")
+                bloqueado = ResultadoEmissao(
+                    sucesso=False, ambiente=ambiente, dados=dados_hist
+                )
+                bloqueado.falha_origem = "dados"
+                bloqueado.mensagens.append(str(erro))
+                setattr(bloqueado, "_site_tentado", True)
+                return bloqueado
+            if item is not None:
+                pdf = item.get("pdf")
+                if pdf and Path(str(pdf)).exists():
+                    registrar(
+                        f">>> CT-e {dados_hist.numero} já tem guia registrada "
+                        f"({Path(str(pdf)).name}); entregando o PDF existente sem "
+                        "enviar lote nenhum."
+                    )
+                    pronto = ResultadoEmissao(
+                        sucesso=True,
+                        ambiente=str(item.get("ambiente") or ambiente),
+                        dados=dados_hist,
+                    )
+                    pronto.pdf_path = Path(str(pdf))
+                    pronto.pdf_local = False
+                    pronto.numero_controle = str(item.get("numero_controle") or "")
+                    pronto.linha_digitavel = str(item.get("linha_digitavel") or "")
+                    pronto.avisos.append(
+                        "Guia já registrada no histórico; nenhum lote foi reenviado."
+                    )
+                    return pronto
+                registrar(
+                    "AVISO: este CT-e já consta como emitido no histórico "
+                    f"(guia {item.get('numero_controle') or 'sem nº'}) e não há PDF "
+                    "local; não vou emitir outra guia. Confira a guia no portal GNRE."
+                )
+                bloqueado = ResultadoEmissao(
+                    sucesso=False, ambiente=ambiente, dados=dados_hist
+                )
+                bloqueado.falha_origem = "dados"
+                bloqueado.mensagens.append(
+                    "CT-e já emitido (histórico do app). Para não duplicar o "
+                    "débito, nenhum lote foi enviado. Consulte a guia no portal GNRE."
+                )
+                setattr(bloqueado, "_site_tentado", True)
+                return bloqueado
 
         def tentar(cert=None, cli=None) -> ResultadoEmissao:
             return emitir_guia(
@@ -4731,11 +5353,23 @@ class AppGNRE:
                 cliente=cli,
             )
 
-        resultado = tentar(certificado, cliente)
-        if not self._falha_por_certificado(resultado):
+        resultado = None
+        erro_rotacao: Exception | None = None
+        try:
+            resultado = tentar(certificado, cliente)
+        except Exception as erro:
+            texto_erro = str(erro)
+            # Lote preso em 404 (outro certificado cria recibo novo) ou CNPJ
+            # não habilitado na UF (102): o outro certificado pode resolver.
+            if "mantém o lote" not in texto_erro and "(102" not in texto_erro:
+                raise
+            erro_rotacao = erro
+        if resultado is not None and not self._falha_por_certificado(resultado):
             return resultado
         guardados = certificados_guardados(CONFIG_PATH)
         if len(guardados) < 2:
+            if erro_rotacao is not None:
+                raise erro_rotacao
             return resultado
         tentados = {
             item["indice"] for item in guardados if item["ativo"]
@@ -4753,13 +5387,34 @@ class AppGNRE:
                     f"AVISO: certificado {item['nome']} indisponível para a troca ({erro})."
                 )
                 continue
-            registrar(
-                "O recibo pertence a outro certificado (603 — é do certificado, "
-                f"não do portal). Tentando o certificado {item['nome']} "
-                f"(CNPJ {novo.cnpj}). Se o recibo já tiver guia nesse certificado, "
-                "ela só é consultada e impressa, sem guia em duplicidade."
-            )
-            resultado = tentar(novo, None)
+            if erro_rotacao is not None and "(102" in str(erro_rotacao):
+                registrar(
+                    "Este CNPJ não está habilitado no WebService para a UF "
+                    f"(102); tentando o certificado {item['nome']} "
+                    f"(CNPJ {novo.cnpj})."
+                )
+            elif erro_rotacao is not None:
+                registrar(
+                    "O portal mantém este lote em 404 mesmo após o reenvio; "
+                    f"tentando o certificado {item['nome']} (CNPJ {novo.cnpj}) para "
+                    "criar um recibo novo. Se a guia já existir, ela só será "
+                    "consultada, sem duplicidade."
+                )
+            else:
+                registrar(
+                    "O recibo pertence a outro certificado (603 — é do certificado, "
+                    f"não do portal). Tentando o certificado {item['nome']} "
+                    f"(CNPJ {novo.cnpj}). Se o recibo já tiver guia nesse certificado, "
+                    "ela só é consultada e impressa, sem guia em duplicidade."
+                )
+            try:
+                resultado = tentar(novo, None)
+            except Exception as erro:
+                texto_erro = str(erro)
+                if "mantém o lote" in texto_erro or "(102" in texto_erro:
+                    erro_rotacao = erro
+                    continue
+                raise
             if not self._falha_por_certificado(resultado):
                 if resultado.sucesso:
                     registrar(
@@ -4767,6 +5422,8 @@ class AppGNRE:
                         "Defina-o como ativo em 'Certificado digital' para usá-lo primeiro."
                     )
                 return resultado
+        if erro_rotacao is not None:
+            raise erro_rotacao
         return resultado
 
     def _executar(
@@ -4778,6 +5435,7 @@ class AppGNRE:
         pagamento: str | None,
         ambiente: str,
     ) -> None:
+        inicio = time.monotonic()
         try:
             dados = self.dados
             if dados is None or self.arquivo_lido != str(Path(caminho).resolve()):
@@ -4799,18 +5457,33 @@ class AppGNRE:
                     "do portal não carregou nesta execução. Nada foi enviado à GNRE."
                 )
             else:
-                resultado = self._emitir_guia_rotativo(
-                    caminho,
-                    ambiente=ambiente,
-                    emitir=emitir,
-                    uf=uf,
-                    vencimento=vencimento,
-                    pagamento=pagamento,
-                    ao_receber=lambda recibo: self.fila.put(("recibo", recibo)),
-                )
+                try:
+                    resultado = self._emitir_guia_rotativo(
+                        caminho,
+                        ambiente=ambiente,
+                        emitir=emitir,
+                        uf=uf,
+                        vencimento=vencimento,
+                        pagamento=pagamento,
+                        ao_receber=lambda recibo: self.fila.put(("recibo", recibo)),
+                    )
+                except Exception:
+                    if ambiente != "1" or not emitir or portal_guia is None:
+                        raise
+                    # WS fora do ar (certificado/rede): o site nacional resolve agora.
+                    site = self._emitir_pelo_site(caminho, dados)
+                    if site is None or not site.sucesso or not site.pdf_path:
+                        raise
+                    resultado = site
+                else:
+                    if ambiente == "1" and emitir:
+                        resultado = self._tentar_site_em_falha(
+                            caminho, dados, resultado
+                        )
         except Exception as erro:
             self.fila.put(("erro", f"{type(erro).__name__}: {erro}"))
         else:
+            setattr(resultado, "_inicio_emissao", inicio)
             self.fila.put(("fim", resultado))
 
     def _emitir_lote(self, caminhos: list[str]) -> None:
@@ -4946,6 +5619,7 @@ class AppGNRE:
                         ("log", f"=== CT-e {indice}/{total}: {Path(caminho).name} ===")
                     )
                     self.fila.put(("lote_etapa", (indice, total)))
+                    inicio_item = time.monotonic()
                     try:
                         resultado = self._emitir_guia_rotativo(
                             caminho,
@@ -4960,6 +5634,11 @@ class AppGNRE:
                                 ("recibo_lote", (i, total, recibo))
                             ),
                         )
+                        if ambiente == "1":
+                            resultado = self._tentar_site_em_falha(
+                                caminho, lidos.get(caminho), resultado
+                            )
+                        setattr(resultado, "_inicio_emissao", inicio_item)
                         item["resultado"] = resultado
                         self._classificar_item(item, resultado)
                     except Exception as erro:
@@ -5079,6 +5758,11 @@ class AppGNRE:
         if not pasta:
             for item in itens:
                 item["destino"] = item.get("pdf_origem") or ""
+                resultado = item.get("resultado")
+                if resultado is not None and item["destino"]:
+                    origem_pdf = Path(str(item["destino"]))
+                    if origem_pdf.exists():
+                        self._registrar_pdf_no_indice(resultado, origem_pdf)
                 self._log(
                     f"Salvamento cancelado; o PDF de CT-e {item['numero']} continua em "
                     f"{item['destino']}."
@@ -5212,20 +5896,13 @@ class AppGNRE:
                     f"AVISO: PDF oficial disponível em {oficial}; não copiei "
                     f"para {destino} ({erro})."
                 )
-        alternativo = destino.with_name(
-            f"{destino.stem} (oficial){destino.suffix}"
+        # A guia já foi entregue e está aberta no leitor: com a nova regra,
+        # no máximo uma guia por emissão — mantenho o arquivo entregue, que
+        # tem o mesmo layout e o QR PIX, sem criar a cópia "(oficial)".
+        return None, (
+            f"A guia já estava aberta; mantive o único arquivo entregue "
+            f"({destino.name}); o PDF oficial traz os mesmos dados."
         )
-        try:
-            shutil.copy2(oficial, alternativo)
-            return alternativo, (
-                f"A guia estava aberta; o PDF oficial foi salvo em "
-                f"{alternativo}."
-            )
-        except OSError as erro:
-            return None, (
-                f"AVISO: PDF oficial disponível em {oficial}; não copiei "
-                f"({erro})."
-            )
 
     # ------------------------------------------------------------------
     # fila e finalização
@@ -5360,24 +6037,34 @@ class AppGNRE:
     def _acompanhar_recibo(self, resultado: ResultadoEmissao) -> None:
         """Coloca o recibo no painel de acompanhamento (ou reaproveita o existente)."""
         recibo = resultado.numero_recibo or ""
+        existente = Acompanhamento._por_recibo.get(recibo)
+        if existente is not None:
+            self._mostrar_painel_guias()
+            self.painel_guias.selecionar(recibo)
+            self._log(
+                f"A guia do recibo {recibo} já está sendo acompanhada no painel."
+            )
+            return
         try:
-            existente = Acompanhamento._por_recibo.get(recibo)
-            if existente is not None:
-                self._mostrar_painel_guias()
-                self.painel_guias.selecionar(recibo)
-                self._log(
-                    f"A guia do recibo {recibo} já está sendo acompanhada no painel."
-                )
-            else:
-                acompanhamento = Acompanhamento(self, resultado)
-                self.painel_guias.adicionar(acompanhamento)
-                self._mostrar_painel_guias()
+            acompanhamento = Acompanhamento(self, resultado)
         except Exception as erro:
             self._log(
-                f"AVISO: não consegui acompanhar a guia no painel ({erro}); "
+                f"AVISO: não consegui criar o acompanhamento ({erro}); "
                 "monitorando em segundo plano."
             )
             self._monitorar_recibo(resultado)
+            return
+        try:
+            self.painel_guias.adicionar(acompanhamento)
+            self._mostrar_painel_guias()
+        except Exception as erro:
+            # O acompanhamento já foi criado (thread ativa): não pode nascer um
+            # segundo monitor para o mesmo recibo, senão dois robôs disputam o
+            # mesmo perfil do Chromium.
+            self._log(
+                f"AVISO: o painel não aceitou a linha ({erro}); a guia segue "
+                "sendo acompanhada em segundo plano."
+            )
 
     def _finalizar(self, resultado: ResultadoEmissao) -> None:
         self.resultado = resultado
@@ -5420,7 +6107,7 @@ class AppGNRE:
             else:
                 self.var_status.set(f"Guia pronta para pagamento: {destino.name}")
                 if resultado.pdf_local and resultado.numero_recibo:
-                    self._retomar_pdf(resultado, silencioso=True)
+                    self._retomar_pdf(resultado, silencioso=True, abrir=False)
         elif guias:
             self.var_status.set(
                 "Guia emitida; o portal não entregou o PDF. Use a linha digitável."
@@ -5538,9 +6225,8 @@ class AppGNRE:
                 "\n\nO navegador do robô está visível e aguarda a resolução "
                 "do captcha até o tempo limite."
                 if self._portal_visivel
-                else "\n\nO navegador do robô está oculto. Se o portal exigir captcha, "
-                "ative 'Portal: navegador visível' no menu e emita novamente — o "
-                "programa aguardará você concluir o captcha para continuar."
+                else "\n\nSe o portal exigir captcha, o navegador abre sozinho "
+                "para você resolver — não precisa ativar nada no menu."
             )
             messagebox.showerror(
                 "Emissão pelo portal estadual",
@@ -5700,7 +6386,8 @@ class AppGNRE:
         messagebox.showerror("Erro", mensagem)
 
     def _retomar_pdf(
-        self, resultado: ResultadoEmissao, silencioso: bool = False
+        self, resultado: ResultadoEmissao, silencioso: bool = False,
+        abrir: bool = True,
     ) -> None:
         """Tenta o PDF oficial em segundo plano quando o lote já está processado."""
         if not resultado.numero_recibo or self.config is None:
@@ -5751,6 +6438,7 @@ class AppGNRE:
                                 recuperacao.pdf_path,
                                 recuperacao.validacao,
                                 silencioso,
+                                abrir,
                             ),
                         )
                     )
@@ -5883,6 +6571,7 @@ class AppGNRE:
                             recuperacao.pdf_path,
                             recuperacao.validacao,
                             bool(resultado.pdf_path),
+                            not bool(resultado.pdf_path),
                         ),
                     )
                 )
@@ -5897,6 +6586,7 @@ class AppGNRE:
         caminho: Path,
         validacao: dict | None = None,
         silencioso: bool = False,
+        abrir: bool = True,
     ) -> None:
         if meu_id != self._pdf_retry_id:
             return
@@ -5935,7 +6625,10 @@ class AppGNRE:
                     self.var_status.set(
                         f"Guia final pronta para pagamento: {aplicado.name}"
                     )
-                    self._abrir_pdf(aplicado)
+                    # Guia já entregue e aberta: o oficial entra em silêncio,
+                    # sem abrir uma segunda janela do mesmo documento.
+                    if abrir:
+                        self._abrir_pdf(aplicado)
             else:
                 self._log(f"PDF oficial confirmado em {caminho}.")
             return
@@ -6019,10 +6712,140 @@ class AppGNRE:
             self._abrir_pdf(destino)
         return destino
 
+    def _tentar_site_em_falha(
+        self, caminho: str, dados: DadosCTe | None, resultado: ResultadoEmissao
+    ) -> ResultadoEmissao:
+        """Lote do WS morreu sem guia: emite pelo site nacional do GNRE."""
+        if resultado is None or resultado.sucesso or resultado.guia_divergente:
+            return resultado
+        if getattr(resultado, "_site_tentado", False):
+            return resultado
+        if resultado.pdf_path or self._guias_processadas(resultado):
+            return resultado
+        if resultado.uf_indisponivel:
+            return resultado
+        codigo = str((resultado.situacao or {}).get("codigo") or "")
+        if codigo == "404":
+            # 404 de CT-e que já tem guia no histórico: entrega o PDF na hora,
+            # em vez de esperar a carência do painel.
+            chave = getattr(dados, "chave", "") if dados is not None else ""
+            item = self._item_do_indice(chave) if chave else None
+            pdf = item.get("pdf") if item is not None else None
+            if pdf and Path(str(pdf)).exists():
+                site = self._emitir_pelo_site(caminho, dados)
+                setattr(resultado, "_site_tentado", True)
+                if site is not None and site.sucesso and site.pdf_path:
+                    return site
+            return resultado
+        if codigo in {"100", "400", "401", "603"}:
+            # Pendente (ou recibo de outro certificado): o painel aciona o
+            # site no prazo definido; emitir aqui poderia duplicar a guia.
+            return resultado
+        resumo = resultado.resumo_lote or {}
+        site = self._emitir_pelo_site(
+            caminho,
+            dados,
+            vencimento=resumo.get("data_vencimento"),
+            pagamento=resumo.get("data_pagamento"),
+        )
+        setattr(resultado, "_site_tentado", True)
+        if site is not None and site.sucesso and site.pdf_path:
+            return site
+        return resultado
+
+    def _emitir_pelo_site(
+        self,
+        caminho: str,
+        dados: DadosCTe | None = None,
+        vencimento=None,
+        pagamento=None,
+    ) -> ResultadoEmissao | None:
+        """Fallback do WS travado: site nacional do GNRE, válido para toda UF."""
+        if portal_guia is None:
+            return None
+        registrar = lambda mensagem: self.fila.put(("log", mensagem))
+        # As informações do CT-e saem sempre do XML, relido agora — o objeto
+        # em memória pode estar velho quando o painel chama esta rotina.
+        try:
+            dados = ler_cte_xml(caminho)
+        except Exception:
+            pass
+        if dados is not None and dados.chave:
+            item = self._item_do_indice(dados.chave)
+            if item is not None:
+                pdf = item.get("pdf")
+                if pdf and Path(str(pdf)).exists():
+                    resultado = ResultadoEmissao(
+                        sucesso=True,
+                        ambiente=str(item.get("ambiente") or "1"),
+                        dados=dados,
+                        pdf_path=Path(str(pdf)),
+                    )
+                    resultado.pdf_local = False
+                    resultado.numero_controle = str(
+                        item.get("numero_controle") or ""
+                    )
+                    resultado.linha_digitavel = str(item.get("linha_digitavel") or "")
+                    resultado.avisos.append(
+                        "Guia já registrada no histórico; reaproveitei o PDF existente."
+                    )
+                    registrar(
+                        f">>> CT-e já tem guia registrada ({Path(str(pdf)).name}); "
+                        "entregando sem emitir de novo."
+                    )
+                    return resultado
+                registrar(
+                    "AVISO: este CT-e já consta como emitido no histórico; "
+                    "não vou emitir outra guia pelo site."
+                )
+                return None
+        uf = (dados.uf_favorecida if dados is not None else "") or ""
+        registrar(
+            ">>> O lote do WS não devolveu o PDF"
+            + (f" (UF {uf})" if uf else "")
+            + "; emitindo pelo site do GNRE agora."
+        )
+        resultado = portal_guia.emitir(
+            caminho,
+            dados=dados,
+            log=registrar,
+            visivel=self._portal_visivel,
+            nacional=True,
+            vencimento=vencimento,
+            pagamento=pagamento,
+        )
+        if resultado.sucesso and resultado.pdf_path:
+            resultado.ambiente = "1"
+            resultado.falha_origem = ""
+            setattr(resultado, "origem_site", True)
+            resultado.avisos.append(
+                "Guia emitida pelo site do GNRE; o lote do WS foi abandonado "
+                "(sem reenvio) para não duplicar a guia."
+            )
+            registrar(">>> Guia emitida pelo site; entregando o PDF.")
+        else:
+            detalhe = " | ".join(resultado.mensagens) or "sem detalhe"
+            registrar(f"AVISO: o site do GNRE não concluiu ({detalhe}).")
+        return resultado
+
+    def _item_do_indice(self, chave: str, tolerante: bool = True) -> dict | None:
+        if self.config is None or self.config.indice_guias is None or not chave:
+            return None
+        bruto = ler_indice_guias(self.config, tolerante=tolerante)
+        for ambiente in ("1", "2"):
+            item = bruto.get(f"{ambiente}:{chave}")
+            if isinstance(item, dict):
+                return item
+        return None
+
     def _registrar_pdf_no_indice(
         self, resultado: ResultadoEmissao, destino: Path
     ) -> None:
-        """Guarda o caminho do PDF final no índice para o histórico do app."""
+        """Grava a guia no histórico somente quando o PDF é entregue.
+
+        Recebimento de lote não entra no histórico: só a guia que chegou em PDF
+        (e foi mostrada ao usuário) conta para a guarda de duplicidade.
+        """
         if (
             self.config is None
             or self.config.indice_guias is None
@@ -6030,31 +6853,60 @@ class AppGNRE:
             or resultado.dados is None
         ):
             return
-        chave = resultado.dados.chave or ""
+        dados = resultado.dados
+        chave = dados.chave or ""
         if not chave:
             return
-        caminho = self.config.indice_guias
+        guias = guias_pagaveis(resultado.guias) if resultado.guias else []
+        guia = guias[0] if guias else {}
+        resumo = resultado.resumo_lote or {}
+        valores = {
+            "uf": str(resumo.get("uf_favorecida") or dados.uf_favorecida or ""),
+            "recibo": resultado.numero_recibo or "",
+            "cte": dados.numero or "",
+            "numero_controle": resultado.numero_controle
+            or str(guia.get("numero") or ""),
+            "linha_digitavel": resultado.linha_digitavel
+            or str(guia.get("linha_digitavel") or ""),
+            "valor": str(
+                guia.get("valor")
+                or resumo.get("valor")
+                or getattr(resultado, "valor", "")
+                or ""
+            ),
+            "valor_mercadoria": (
+                f"{dados.valor_mercadoria:.2f}"
+                if dados.valor_mercadoria is not None
+                else ""
+            ),
+            "valor_cte": (
+                f"{dados.valor_cte:.2f}" if dados.valor_cte is not None else ""
+            ),
+            "data_vencimento": str(
+                guia.get("data_vencimento") or resumo.get("data_vencimento") or ""
+            ),
+            "xml": dados.caminho or "",
+            "pdf": str(destino),
+        }
+        if getattr(resultado, "origem_site", False):
+            valores["manual"] = True
+            valores["origem"] = "site"
+        valores = {campo: valor for campo, valor in valores.items() if valor}
+
+        def registrar(indice: dict):
+            chave_indice = f"{resultado.ambiente}:{chave}"
+            item = indice.get(chave_indice)
+            if not isinstance(item, dict):
+                item = {"chave": chave, "ambiente": resultado.ambiente}
+                indice[chave_indice] = item
+            if all(item.get(campo) == valor for campo, valor in valores.items()):
+                return False
+            item.update(valores)
+            item["emitida_em"] = datetime.now().isoformat(timespec="seconds")
+            return True
+
         try:
-            bruto = json.loads(caminho.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(bruto, dict):
-            return
-        item = bruto.get(f"{resultado.ambiente}:{chave}")
-        if not isinstance(item, dict):
-            return
-        cte = resultado.dados.numero or ""
-        if item.get("pdf") == str(destino) and item.get("cte") == cte:
-            return
-        item["pdf"] = str(destino)
-        item["cte"] = cte
-        try:
-            temporario = caminho.with_name(caminho.name + ".tmp")
-            temporario.write_text(
-                json.dumps(bruto, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            os.replace(temporario, caminho)
+            atualizar_indice_guias(self.config, registrar, tolerante=True)
         except OSError as erro:
             self._log(f"AVISO: não registrei o PDF no histórico ({erro}).")
 
@@ -6662,6 +7514,32 @@ class DialogoEdocs(Janela):
         self.app._log("Conta do portal Edocs removida.")
 
 
+_MUTEX_INSTANCIA = None
+
+
+def _garantir_instancia_unica() -> bool:
+    """Impede duas cópias do app mexerem no mesmo histórico e certificado."""
+    global _MUTEX_INSTANCIA
+    if os.name != "nt" or os.environ.get("GNRE_PERMITIR_MULTIPLAS") == "1":
+        return True
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    identificador = kernel32.CreateMutexW(
+        None, 0, "Local\\EmissorGNRE-Transreis"
+    )
+    if not identificador:
+        return True
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(identificador)
+        return False
+    _MUTEX_INSTANCIA = identificador
+    return True
+
+
 def main() -> None:
     # Sem isso o Windows estica a janela em telas com escala > 100% e o texto fica borrado.
     try:
@@ -6691,6 +7569,19 @@ def main() -> None:
             f"do programa.\n\nPasta: {DADOS_DIR}\n\n{erro}",
         )
         return
+    if not _garantir_instancia_unica():
+        from tkinter import messagebox
+
+        messagebox.showinfo(
+            "Emissor de Guias já está aberto",
+            "O Emissor de Guias - TRANSREIS já está aberto neste computador.\n"
+            "Use a janela que já está na tela.",
+        )
+        return
+    try:
+        limpar_sobras()
+    except Exception:
+        pass
     root = tk.Tk()
     AppGNRE(root)
     root.mainloop()

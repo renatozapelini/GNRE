@@ -221,6 +221,15 @@ def _logo_pix(c: canvas.Canvas, x: float, topo: float) -> None:
     )
 
 
+def _aviso_sem_pix(c: canvas.Canvas, x: float, topo: float) -> None:
+    """Caixa oficial 'UF não emite QR Code PIX.' (medida no PDF do portal)."""
+    c.setStrokeColorRGB(0, 0, 0)
+    c.setLineWidth(0.5)
+    c.rect(x, _y(topo + 55.0), 55.0, 55.0, stroke=1, fill=0)
+    _texto(c, x + 27.5, topo + 25.99, "UF não emite", NORMAL, 7, "center")
+    _texto(c, x + 27.5, topo + 34.14, "QR Code PIX.", NORMAL, 7, "center")
+
+
 def _grade(c: canvas.Canvas, dy: float, segunda: bool = False) -> None:
     c.setStrokeColorRGB(0, 0, 0)
     c.setLineWidth(1)
@@ -378,8 +387,12 @@ def _desenhar_via(c: canvas.Canvas, guia: dict, dy: float, via: str,
     if codigo:
         _barras(c, codigo, _BARRAS_TOPO + dy)
     x_logo = 395.0 if segunda else 396.0
-    _qr(c, str(guia.get("qrcode") or ""), 413.0, 206.0 + dy)
-    _logo_pix(c, x_logo, 222.0 + dy)
+    payload = str(guia.get("qrcode") or "")
+    if payload:
+        _qr(c, payload, 413.0, 206.0 + dy)
+        _logo_pix(c, x_logo, 222.0 + dy)
+    else:
+        _aviso_sem_pix(c, 419.0, 211.0 + dy)
 
 
 def _separador(c: canvas.Canvas) -> None:

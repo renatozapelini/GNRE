@@ -1,0 +1,618 @@
+"""Robô do site nacional do GNRE (https://www.gnre.pe.gov.br:444) para qualquer UF.
+
+Fluxo sem login: UF favorecida -> identificação do contribuinte emitente ->
+receita 100030 -> documento de origem -> validar (reCAPTCHA) -> emitir ->
+baixar PDF. Se o reCAPTCHA aparecer com o navegador oculto, o adapter avisa
+``CaptchaRequerido`` e o runner reabre o navegador visível para o usuário
+resolver.
+
+Cada UF pode ter particularidades (receita, tipo de documento, campos
+adicionais). O padrão nacional fica em ``portal_gnre`` na configuração; um
+bloco ``ufs.<UF>`` sobrepõe o que for necessário, UF a UF.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+import unicodedata
+from datetime import date, datetime
+from pathlib import Path
+from urllib.parse import urljoin
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+from ..models import Guia, somente_digitos
+from ..pdfcheck import _extrair_texto
+from .base import BaseAdapter, CaptchaRequerido, FalhaPortal, Resultado
+
+URL_PADRAO = "https://www.gnre.pe.gov.br:444/gnre/v/guia/index"
+
+
+class AdapterPortalGNRE(BaseAdapter):
+    nome = "Portal GNRE (site nacional)"
+    _CAMPOS_SEM_MASCARA = (
+        "#razaoSocialEmitente",
+        "#enderecoEmitente",
+        "#campoAdicional00",
+        "#campoAdicional01",
+    )
+
+    def __init__(self, config: dict, log=None, uf: str = "RS"):
+        super().__init__(config, log)
+        self.uf = (uf or "RS").strip().upper()
+
+    # ------------------------------------------------------------------ helpers
+    def _opcao(self, chave: str, padrao=None):
+        """Preferência: bloco da UF em ``ufs``; senão ``portal_gnre``."""
+        valor = self.config.get("ufs", {}).get(self.uf, {}).get(chave)
+        if valor in (None, ""):
+            valor = self.config.get("portal_gnre", {}).get(chave)
+        return padrao if valor in (None, "") else valor
+
+    def _ok(self, page) -> None:
+        # O aviso pode aparecer alguns instantes depois do clique.
+        for _ in range(3):
+            try:
+                botao = page.locator(".ui-dialog button:has-text('Ok')")
+                if botao.count() and botao.first.is_visible():
+                    texto = " ".join(
+                        page.locator(".ui-dialog").first.inner_text().split()
+                    )
+                    self.log(f"{self.uf}: portal avisou: {texto}", "aviso")
+                    botao.first.click()
+                    page.wait_for_timeout(150)
+                    return
+            except Exception:
+                pass
+            page.wait_for_timeout(250)
+
+    def _erro_dialogo(self, page) -> str:
+        try:
+            for dialogo in page.locator(".ui-dialog").all():
+                if not dialogo.is_visible():
+                    continue
+                texto = " ".join(dialogo.inner_text().split())
+                if texto and "Validando" not in texto and "Carregando" not in texto:
+                    return texto
+        except Exception:
+            pass
+        return ""
+
+    def _clicar(self, page, seletor: str) -> None:
+        try:
+            page.click(seletor, timeout=5000)
+        except PlaywrightTimeout:
+            page.evaluate(
+                "() => document.querySelectorAll('.ui-widget-overlay')"
+                ".forEach((e) => e.remove())"
+            )
+            page.click(seletor, force=True)
+
+    def _digitar(
+        self, page, seletor: str, texto: str, atraso: int = 3
+    ) -> None:
+        campo = page.locator(seletor).first
+        try:
+            campo.click(timeout=5000)
+        except PlaywrightTimeout:
+            # Overlay do jQuery UI sobra entre tentativas e bloqueia o clique;
+            # é só uma camada visual, então some com ela e tenta de novo.
+            page.evaluate(
+                "() => document.querySelectorAll('.ui-widget-overlay')"
+                ".forEach((e) => e.remove())"
+            )
+            campo.click(force=True)
+        texto = str(texto)
+        if seletor in self._CAMPOS_SEM_MASCARA:
+            # Texto livre: preenchimento direto, sem simular tecla por tecla.
+            campo.fill(texto)
+        else:
+            # Campos com máscara dependem dos eventos de tecla.
+            campo.fill("")
+            campo.press_sequentially(texto, delay=atraso)
+        campo.press("Tab")
+
+    def _digitar_conferindo_digitos(
+        self, page, seletor: str, texto: str, rotulo: str
+    ) -> None:
+        """Digita em campo com máscara e confere os dígitos gravados.
+
+        A digitação tecla a tecla já perdeu caracteres em campo longo; se o
+        que ficou no portal não bater com o valor, a guia não é enviada.
+        """
+        esperado = somente_digitos(str(texto))
+        campo = page.locator(seletor).first
+        for atraso in (3, 25, 60):
+            self._digitar(page, seletor, texto, atraso=atraso)
+            if somente_digitos(campo.input_value()) == esperado:
+                return
+        # A máscara às vezes embaralha a digitação por tecla (CNPJ já chegou
+        # como 31.288.000/1220-31): grava o valor de uma vez e confere.
+        # No CNPJ/CPF o portal valida o texto com máscara, então grava
+        # formatado; nos demais campos o próprio texto já serve.
+        formatado = str(texto)
+        if seletor == "#documentoEmitente":
+            if len(esperado) == 14:
+                formatado = (
+                    f"{esperado[:2]}.{esperado[2:5]}.{esperado[5:8]}/"
+                    f"{esperado[8:12]}-{esperado[12:]}"
+                )
+            elif len(esperado) == 11:
+                formatado = f"{esperado[:3]}.{esperado[3:6]}.{esperado[6:9]}-{esperado[9:]}"
+        for estrategia in ("fill", "js"):
+            try:
+                if estrategia == "fill":
+                    campo.fill(formatado)
+                    campo.press("Tab")
+                else:
+                    page.evaluate(
+                        """([seletor, texto]) => {
+                            const el = document.querySelector(seletor);
+                            const setter = Object.getOwnPropertyDescriptor(
+                                HTMLInputElement.prototype, 'value').set;
+                            setter.call(el, texto);
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                            el.dispatchEvent(new Event('change', { bubbles: true }));
+                            el.blur();
+                        }""",
+                        [seletor, formatado],
+                    )
+            except Exception:
+                continue
+            if somente_digitos(campo.input_value()) == esperado:
+                return
+        atual = campo.input_value().strip()
+        raise FalhaPortal(
+            f"{self.uf}: a {rotulo} não ficou correta no portal "
+            f"(esperado '{texto}', ficou '{atual}'). Guia não enviada."
+        )
+
+    def _digitar_data(self, page, seletor: str, valor: date) -> None:
+        # Máscara dd/mm/aaaa: relê o campo e repete com pausas maiores se a
+        # digitação rápida embaralhar dígitos (ex.: 07/12/0226 no MG).
+        esperado = valor.strftime("%d/%m/%Y")
+        texto = valor.strftime("%d%m%Y")
+        campo = page.locator(seletor).first
+        for atraso in (6, 25, 60):
+            campo.click()
+            campo.fill("")
+            campo.press_sequentially(texto, delay=atraso)
+            campo.press("Tab")
+            if campo.input_value().strip() == esperado:
+                return
+        page.evaluate(
+            """([seletor, texto]) => {
+                const el = document.querySelector(seletor);
+                const setter = Object.getOwnPropertyDescriptor(
+                    HTMLInputElement.prototype, 'value').set;
+                setter.call(el, texto);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.blur();
+            }""",
+            [seletor, esperado],
+        )
+        atual = campo.input_value().strip()
+        if atual != esperado:
+            raise FalhaPortal(
+                f"{self.uf}: a data não ficou correta no portal "
+                f"(esperado {esperado}, ficou '{atual}'). Guia não enviada."
+            )
+
+    def _digitar_conferindo(
+        self, page, seletor: str, texto: str, rotulo: str
+    ) -> None:
+        """Digita e confere o valor; nunca segue com campo incompleto.
+
+        A digitação tecla a tecla já perdeu caracteres em campo longo (chave
+        do CT-e chegou com 43 dígitos no RS), então o valor digitado é
+        relido e o envio é bloqueado se não bater.
+        """
+        esperado = str(texto)
+        campo = page.locator(seletor).first
+        for _ in range(3):
+            self._digitar(page, seletor, esperado)
+            if campo.input_value().strip() == esperado:
+                return
+        page.evaluate(
+            """([seletor, texto]) => {
+                const el = document.querySelector(seletor);
+                const setter = Object.getOwnPropertyDescriptor(
+                    HTMLInputElement.prototype, 'value').set;
+                setter.call(el, texto);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.blur();
+            }""",
+            [seletor, esperado],
+        )
+        atual = campo.input_value().strip()
+        if atual != esperado:
+            raise FalhaPortal(
+                f"{self.uf}: a {rotulo} não ficou completa no portal "
+                f"(esperado '{esperado}', ficou '{atual}'). Guia não enviada."
+            )
+
+    def _digitar_se_existe(self, page, seletor: str, texto: str) -> bool:
+        """Preenche só quando o campo existe e está visível na UF."""
+        try:
+            campo = page.locator(seletor).first
+            if campo.count() and campo.is_visible():
+                self._digitar(page, seletor, texto)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _municipio(self, page, nome: str) -> None:
+        try:
+            page.wait_for_function(
+                "() => { const s = document.querySelector('#municipioEmitente');"
+                " return s && s.options.length > 1; }",
+                timeout=15000,
+            )
+        except PlaywrightTimeout as erro:
+            raise FalhaPortal(
+                f"{self.uf}: o portal não carregou os municípios do emitente."
+            ) from erro
+        alvo = self._normalizar(nome)
+        valor = page.evaluate(
+            """(alvo) => {
+                const s = document.querySelector('#municipioEmitente');
+                const n = (t) => t.normalize('NFKD').replace(/[\\u0300-\\u036f]/g, '')
+                    .toUpperCase().replace(/\\s+/g, ' ').trim();
+                const o = Array.from(s.options).find((e) => n(e.textContent) === alvo);
+                return o ? o.value : null;
+            }""",
+            alvo,
+        )
+        if not valor:
+            raise FalhaPortal(
+                f"{self.uf}: município '{nome}' do emitente não encontrado no site."
+            )
+        page.select_option("#municipioEmitente", valor)
+
+    @staticmethod
+    def _normalizar(texto: str) -> str:
+        limpo = unicodedata.normalize("NFKD", texto or "")
+        return (
+            "".join(c for c in limpo if not unicodedata.combining(c))
+            .upper()
+            .replace("\n", " ")
+            .strip()
+        )
+
+    def _data_override(self, valor) -> date | None:
+        if isinstance(valor, date) and not isinstance(valor, datetime):
+            return valor
+        if isinstance(valor, datetime):
+            return valor.date()
+        if isinstance(valor, str) and valor:
+            try:
+                return date.fromisoformat(valor[:10])
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _token_captcha(page) -> str:
+        """Token preenchido pelo reCAPTCHA assim que o desafio é concluído."""
+        try:
+            return (
+                page.evaluate(
+                    """() => {
+                        const campos = document.querySelectorAll(
+                            'textarea[name="g-recaptcha-response"], ' +
+                            'textarea#g-recaptcha-response'
+                        );
+                        for (const e of campos) {
+                            if (e.value && e.value.length > 20) return e.value;
+                        }
+                        return '';
+                    }"""
+                )
+                or ""
+            )
+        except Exception:
+            return ""
+
+    # ------------------------------------------------------------------- passos
+    def _preencher(self, page, guia: Guia) -> float:
+        inicio = time.monotonic()
+        detalhar = bool(os.environ.get("GNRE_ROBO_TEMPOS"))
+        marcas: list[tuple[str, float]] = [("inicio", inicio)]
+
+        def marco(rotulo: str) -> None:
+            if detalhar:
+                marcas.append((rotulo, time.monotonic()))
+
+        url = self._opcao("url", URL_PADRAO)
+        page.goto(url, wait_until="domcontentloaded", timeout=90000)
+        self.esperar(page, "#ufFavorecida", timeout=30000)
+        try:
+            page.evaluate(
+                "() => document.querySelectorAll('.ui-widget-overlay')"
+                ".forEach((e) => e.remove())"
+            )
+        except Exception:
+            pass
+        page.select_option("#ufFavorecida", guia.uf)
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=30000)
+        except PlaywrightTimeout:
+            pass
+        self.esperar(page, "#fsTipoGnre", timeout=30000)
+        marco("portal")
+        self._clicar(page, "#optGnreSimples")
+        self._ok(page)
+        marco("tipo")
+
+        emitente = guia.emitente
+        if emitente.ie and emitente.uf == guia.uf:
+            self._clicar(page, "#optInscrito")
+            self._ok(page)
+            self._digitar_conferindo_digitos(
+                page, "#inscricaoEstadualEmitente", emitente.ie,
+                "inscrição estadual do emitente",
+            )
+        else:
+            self._clicar(page, "#optNaoInscrito")
+            self._ok(page)
+            self._clicar(page, "#tipoCNPJ" if emitente.cnpj else "#tipoCPF")
+            self._digitar_conferindo_digitos(
+                page, "#documentoEmitente", emitente.documento,
+                "documento do emitente",
+            )
+            self._digitar(page, "#razaoSocialEmitente", emitente.nome)
+            endereco = (emitente.endereco_completo or emitente.endereco)[:60]
+            self._digitar(page, "#enderecoEmitente", endereco)
+            if emitente.uf:
+                page.select_option("#ufEmitente", emitente.uf)
+            self._municipio(
+                page, emitente.municipio_nome or guia.municipio_ini_nome
+            )
+            if emitente.cep:
+                self._digitar(page, "#cepEmitente", emitente.cep)
+        marco("emitente")
+
+        page.select_option("#receita", str(self._opcao("receita", guia.receita or "100030")))
+        self.esperar(page, "#tipoDocOrigem", timeout=25000)
+        self._ok(page)
+        marco("receita")
+        page.select_option(
+            "#tipoDocOrigem", str(self._opcao("tipo_doc_origem", "07"))
+        )
+        documento = guia.numero_cte or (
+            guia.chave_cte.lstrip("0") if guia.chave_cte else ""
+        )
+        if not documento:
+            raise FalhaPortal(
+                f"{self.uf}: CT-e sem número nem chave para o documento de origem."
+            )
+        self._digitar_conferindo_digitos(
+            page, "#numeroDocumentoOrigem", documento, "número do documento de origem"
+        )
+        marco("documento")
+
+        vencimento = (
+            self._data_override(getattr(self, "vencimento_override", None))
+            or guia.vencimento
+            or date.today()
+        )
+        self._digitar_data(page, "#dataVencimento", vencimento)
+        self._digitar_conferindo_digitos(
+            page, "#valor", guia.valor_br, "valor da guia"
+        )
+        if len(somente_digitos(guia.chave_cte)) == 44:
+            campo_chave = page.locator("#campoAdicional00").first
+            if campo_chave.count() and campo_chave.is_visible():
+                self._digitar_conferindo(
+                    page, "#campoAdicional00", guia.chave_cte, "chave do CT-e"
+                )
+            self._digitar_se_existe(
+                page, "#campoAdicional01", f"CT-e {guia.chave_cte}"
+            )
+        pagamento = (
+            self._data_override(getattr(self, "pagamento_override", None))
+            or date.today()
+        )
+        self._digitar_data(page, "#dataPagamento", pagamento)
+        if len(guia.valor_br) > 12:
+            raise FalhaPortal(f"{self.uf}: valor inválido para o site.")
+        marco("valores")
+        if detalhar and len(marcas) > 1:
+            partes = [
+                f"{marcas[i][0]} {marcas[i][1] - marcas[i - 1][1]:.1f}s"
+                for i in range(1, len(marcas))
+            ]
+            self.log(
+                f"{self.uf}: tempos do preenchimento: " + " | ".join(partes),
+                "passo",
+            )
+        return time.monotonic() - inicio
+
+    def _aguardar(self, page, segundos: float) -> str:
+        """Espera a validação; devolve ok, captcha, erro:<texto> ou tempo."""
+        limite = time.monotonic() + segundos
+        while time.monotonic() < limite:
+            if self.visivel(page, "#baixar"):
+                return "ok"
+            erro = self._erro_dialogo(page)
+            if erro:
+                return "erro:" + erro
+            if self.tem_captcha(page):
+                return "captcha"
+            page.wait_for_timeout(250)
+        return "tempo"
+
+    def _diagnosticar_erro(self, page) -> None:
+        """Salva o diálogo e, depois de fechá-lo, o estado dos campos."""
+        self.diagnostico(page, "validacao")
+        self._ok(page)
+        page.wait_for_timeout(500)
+        self.diagnostico(page, "validacao_campos")
+
+    def _validar(self, page) -> None:
+        self.clicar(page, "#validar")
+        estado = self._aguardar(page, 40)
+        if estado == "tempo":
+            # Portal lento: mais uma janela antes de concluir que travou.
+            estado = self._aguardar(page, 60)
+        if estado == "ok":
+            return
+        if estado.startswith("erro:"):
+            self._diagnosticar_erro(page)
+            raise FalhaPortal(f"{self.uf}: o site recusou a guia — {estado[5:]}")
+        if estado == "tempo":
+            # Sem captcha e sem confirmação: não reenviar (evita guia dupla).
+            self.diagnostico(page, "validacao_lenta")
+            raise FalhaPortal(
+                f"{self.uf}: o site não respondeu à validação (nem confirmação "
+                "nem captcha); tente de novo em instantes."
+            )
+        if not self.modo_visivel:
+            raise CaptchaRequerido(
+                f"{self.uf}: o site pediu reCAPTCHA; exibindo somente o desafio "
+                "para você resolver."
+            )
+
+        controle = {"clicou": False}
+
+        def concluido() -> bool:
+            if self.visivel(page, "#baixar"):
+                return True
+            erro = self._erro_dialogo(page)
+            if erro:
+                return True
+            # O checkbox resolvido continua visível, então "captcha na tela"
+            # não serve: o sinal de conclusão é o token do reCAPTCHA. Token
+            # vazio = ainda pendente; com token, valida na hora (o token
+            # expira em ~2 min e o portal recusaria a validação).
+            if not self._token_captcha(page):
+                controle["clicou"] = False
+                return False
+            if not controle["clicou"]:
+                controle["clicou"] = True
+                try:
+                    self.clicar(page, "#validar")
+                except Exception:
+                    controle["clicou"] = False
+            return False
+
+        resolvido = self.aguardar_captcha(
+            page,
+            concluido=concluido,
+            etapa="validar",
+            mensagem_usuario=(
+                "resolva o reCAPTCHA no navegador ('não sou um robô') "
+                "para validar a guia"
+            ),
+        )
+        if not resolvido:
+            self.falhar_captcha(
+                page, "validar", f"{self.uf}: o reCAPTCHA não foi resolvido a tempo."
+            )
+        erro = self._erro_dialogo(page)
+        if erro:
+            self._diagnosticar_erro(page)
+            raise FalhaPortal(f"{self.uf}: o site recusou a guia — {erro}")
+        self.esperar(page, "#baixar", timeout=60000)
+
+    def _baixar(self, page) -> bytes:
+        try:
+            with page.expect_download(timeout=30000) as baixado:
+                self.clicar(page, "#baixar")
+            return Path(baixado.value.path()).read_bytes()
+        except PlaywrightTimeout:
+            pass
+        url_pdf = ""
+        for _ in range(20):
+            url_pdf = page.evaluate(
+                """() => {
+                    const itens = Array.from(
+                        document.querySelectorAll('iframe, embed, object')
+                    ).map((e) => e.src || e.data || '');
+                    return itens.find((s) => s && s.includes('baixar')) || '';
+                }"""
+            )
+            if url_pdf:
+                break
+            page.wait_for_timeout(300)
+        if not url_pdf:
+            href = page.evaluate(
+                """() => {
+                    const b = document.querySelector('#baixar');
+                    return b ? (b.href || b.getAttribute('onclick') || '') : '';
+                }"""
+            )
+            achado = re.search(r"(baixar/[^\\s'\"()]+)", href or "")
+            if achado:
+                url_pdf = urljoin(page.url, achado.group(1))
+        if not url_pdf:
+            self.diagnostico(page, "download_pdf")
+            raise FalhaPortal(
+                f"{self.uf}: a guia validou, mas o site não entregou o PDF."
+            )
+        resposta = page.request.get(url_pdf, timeout=60000)
+        if not resposta.ok:
+            self.diagnostico(page, "download_pdf")
+            raise FalhaPortal(
+                f"{self.uf}: o download do PDF falhou (HTTP {resposta.status})."
+            )
+        return resposta.body()
+
+    @staticmethod
+    def _numeros_pdf(pdf: bytes) -> tuple[str, str]:
+        texto = _extrair_texto(pdf)
+        # O Nº de Controle é um token isolado de 16 dígitos; a concatenação
+        # de dígitos juntaria a receita (100030) e criaria falso positivo.
+        numeros = re.findall(r"(?<!\d)(\d{16})(?!\d)", texto)
+        numero = numeros[0] if numeros else ""
+        digitos = somente_digitos(texto)
+        linha = re.search(r"858\d{45}", digitos)
+        return numero, (linha.group(0) if linha else "")
+
+    # ------------------------------------------------------------------ contrato
+    def emitir(self, page, guia: Guia) -> Resultado:
+        segundos_preenchimento = self._preencher(page, guia)
+        self.log(
+            f"{self.uf}: formulário do site preenchido em "
+            f"{segundos_preenchimento:.1f}s.",
+            "passo",
+        )
+        try:
+            self._validar(page)
+        except FalhaPortal as erro:
+            if "erro ao validar o captcha" not in str(erro).lower():
+                raise
+            # O portal recusou o token (quase sempre por demora para resolver)
+            # e limpou o formulário. Na segunda tentativa o navegador inteiro
+            # é forçado na tela, para o usuário ver o formulário e o desafio.
+            self.log(
+                f"{self.uf}: o portal recusou o captcha; abrindo o navegador "
+                "inteiro para a segunda tentativa.",
+                "aviso",
+            )
+            self.mostrar_navegador(page)
+            segundos_preenchimento = self._preencher(page, guia)
+            self._validar(page)
+        self.log(f"{self.uf}: guia emitida e validada no site; baixando o PDF...", "passo")
+        pdf = self._baixar(page)
+        numero, linha = self._numeros_pdf(pdf)
+        if not numero:
+            raise FalhaPortal(
+                f"{self.uf}: o PDF baixado não trouxe o Nº de Controle."
+            )
+        self.log(f"{self.uf}: guia {numero} emitida pelo site.", "ok")
+        return Resultado(
+            pdf=pdf,
+            identificador=numero,
+            detalhes={
+                "linha_digitavel": linha,
+                "valor": guia.valor_br,
+                "segundos_preenchimento": round(segundos_preenchimento, 1),
+                "origem": "site",
+            },
+        )

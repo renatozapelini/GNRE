@@ -13,9 +13,10 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -448,14 +449,17 @@ def _ler_cache(caminho: Path, horas: int) -> dict | None:
 
 def _gravar_cache(caminho: Path, config: dict) -> None:
     caminho.parent.mkdir(parents=True, exist_ok=True)
-    caminho.write_text(
-        json.dumps(
-            {"obtido_em": datetime.now().isoformat(timespec="seconds"), "config": config},
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
+    conteudo = json.dumps(
+        {"obtido_em": datetime.now().isoformat(timespec="seconds"), "config": config},
+        ensure_ascii=False,
+        indent=2,
     )
+    temporario = caminho.with_name(caminho.name + ".tmp")
+    with temporario.open("w", encoding="utf-8") as arquivo:
+        arquivo.write(conteudo)
+        arquivo.flush()
+        os.fsync(arquivo.fileno())
+    os.replace(temporario, caminho)
 
 
 def normalizar_config_uf(xml_bytes: bytes, uf: str, receita: str) -> dict:
@@ -553,6 +557,8 @@ def montar_regras(
 
     receita = str(local.get("receita") or "100030")
     detalhamento = local.get("detalhamento")
+    if ambiente == "1" and local.get("detalhamento_producao"):
+        detalhamento = local["detalhamento_producao"]
     tipo_preferido = str(local.get("documento_tipo_preferido") or "07")
 
     if live and live_receita.get("codigo") != receita:
@@ -1784,6 +1790,9 @@ class ResultadoEmissao:
     divergencias: list[str] = field(default_factory=list)
     validacao: dict | None = None
     falha_origem: str = ""  # "portal", "certificado" ou "dados"
+    numero_controle: str = ""
+    linha_digitavel: str = ""
+    valor: str = ""
 
     def resumo(self) -> str:
         linhas = [f"Ambiente: {NOME_AMBIENTE.get(self.ambiente, self.ambiente)}"]
@@ -1942,61 +1951,116 @@ def _regras_locais_completas(locais: dict, uf: str, ambiente: str) -> bool:
 # índice de guias já emitidas por CT-e (proteção contra duplicidade)
 # ---------------------------------------------------------------------------
 
+# Emissão, painel de acompanhamento e robô atualizam o mesmo arquivo; sem a
+# trava um read-modify-write concorrente apagava entradas (guarda de duplicata).
+_INDICE_TRAVA = threading.RLock()
 
-def _ler_indice(config: ConfigGNRE) -> dict:
+
+class ErroIndiceCorrompido(ErroGNRE):
+    """O histórico de guias existe mas não pode ser lido com segurança."""
+
+
+def _quarentena_indice(caminho: Path) -> None:
+    try:
+        alvo = caminho.with_name(
+            f"{caminho.name}.corrupt-{datetime.now():%Y%m%d-%H%M%S}"
+        )
+        os.replace(caminho, alvo)
+    except OSError:
+        pass
+
+
+def ler_indice_guias(config: ConfigGNRE, tolerante: bool = False) -> dict:
+    """Lê o índice; usa o .bak se o arquivo principal estiver corrompido.
+
+    Sem backup válido, ``tolerante=False`` levanta ErroIndiceCorrompido para a
+    emissão falhar fechada (melhor bloquear do que arriscar guia duplicada).
+    ``tolerante=True`` devolve {} e preserva o arquivo quebrado em quarentena.
+    """
     caminho = config.indice_guias
     if caminho is None or not caminho.exists():
         return {}
-    try:
-        bruto = json.loads(caminho.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    with _INDICE_TRAVA:
+        try:
+            bruto = json.loads(caminho.read_text(encoding="utf-8"))
+            if not isinstance(bruto, dict):
+                raise ValueError("índice não é um objeto JSON")
+            return bruto
+        except (OSError, ValueError):
+            backup = caminho.with_name(caminho.name + ".bak")
+            if backup.exists():
+                try:
+                    bruto = json.loads(backup.read_text(encoding="utf-8"))
+                    if isinstance(bruto, dict):
+                        _quarentena_indice(caminho)
+                        _gravar_indice_travado(caminho, bruto)
+                        return bruto
+                except (OSError, ValueError):
+                    pass
+            _quarentena_indice(caminho)
+            if tolerante:
+                return {}
+            raise ErroIndiceCorrompido(
+                "O histórico de guias está ilegível e não há backup válido "
+                f"({caminho.name}). O arquivo quebrado foi preservado com a extensão "
+                ".corrupt- e, para não arriscar uma guia duplicada, a emissão foi "
+                f"bloqueada. Restaure {caminho.name}.bak ou um backup da pasta "
+                f"{caminho.parent} e tente novamente."
+            )
+
+
+def _gravar_indice_travado(caminho: Path, dados: dict) -> None:
+    """Gravação atômica com fsync; o .bak espelha sempre a versão mais nova.
+
+    O backup precisa conter as últimas guias registradas: restaurar uma versão
+    antiga esconderia um CT-e já emitido e abriria caminho para duplicata.
+    """
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    conteudo = json.dumps(dados, ensure_ascii=False, indent=2) + "\n"
+    temporario = caminho.with_name(caminho.name + ".tmp")
+    with temporario.open("w", encoding="utf-8") as arquivo:
+        arquivo.write(conteudo)
+        arquivo.flush()
+        os.fsync(arquivo.fileno())
+    backup = caminho.with_name(caminho.name + ".bak")
+    temporario_bak = backup.with_name(backup.name + ".tmp")
+    with temporario_bak.open("w", encoding="utf-8") as arquivo:
+        arquivo.write(conteudo)
+        arquivo.flush()
+        os.fsync(arquivo.fileno())
+    os.replace(temporario_bak, backup)
+    os.replace(temporario, caminho)
+
+
+def gravar_indice_guias(config: ConfigGNRE, dados: dict) -> None:
+    caminho = config.indice_guias
+    if caminho is None:
+        return
+    with _INDICE_TRAVA:
+        _gravar_indice_travado(caminho, dados)
+
+
+def atualizar_indice_guias(config: ConfigGNRE, mutador, tolerante: bool = True) -> dict:
+    """Lê, altera e grava o índice sob a mesma trava (sem lost update)."""
+    caminho = config.indice_guias
+    if caminho is None:
         return {}
-    return bruto if isinstance(bruto, dict) else {}
+    with _INDICE_TRAVA:
+        dados = ler_indice_guias(config, tolerante=tolerante)
+        resultado = mutador(dados)
+        if resultado is not False:
+            _gravar_indice_travado(caminho, dados)
+        return dados
 
 
 def _recibo_do_indice(config: ConfigGNRE, chave: str, ambiente: str) -> str | None:
-    """Recibo registrado para este CT-e, mesmo que a pasta de saída tenha mudado."""
-    item = _ler_indice(config).get(f"{ambiente}:{chave}") or {}
+    """Recibo registrado para este CT-e, mesmo que a pasta de saída tenha mudado.
+
+    Corre no envio: índice ilegível levanta ErroIndiceCorrompido (falha fechada).
+    """
+    item = ler_indice_guias(config).get(f"{ambiente}:{chave}") or {}
     recibo = somente_digitos(str(item.get("recibo") or ""))
     return recibo or None
-
-
-def _registrar_no_indice(
-    config: ConfigGNRE,
-    ambiente: str,
-    chave: str,
-    uf: str,
-    recibo: str,
-    guia: dict,
-    valor_mercadoria=None,
-    valor_cte=None,
-) -> None:
-    caminho = config.indice_guias
-    if caminho is None or not chave or not recibo:
-        return
-    dados = _ler_indice(config)
-    registro = {
-        "chave": chave,
-        "ambiente": ambiente,
-        "uf": uf,
-        "recibo": recibo,
-        "numero_controle": str(guia.get("numero") or ""),
-        "linha_digitavel": str(guia.get("linha_digitavel") or ""),
-        "valor": str(guia.get("valor") or ""),
-        "valor_mercadoria": str(valor_mercadoria or ""),
-        "valor_cte": str(valor_cte or ""),
-        "data_vencimento": str(guia.get("data_vencimento") or ""),
-        "emitida_em": datetime.now().isoformat(timespec="seconds"),
-    }
-    chave_indice = f"{ambiente}:{chave}"
-    if dados.get(chave_indice) == registro:
-        return
-    dados[chave_indice] = registro
-    try:
-        _salvar(caminho, json.dumps(dados, ensure_ascii=False, indent=2) + "\n")
-    except OSError as erro:
-        # O índice é uma proteção extra; a pasta de saída continua sendo a fonte.
-        print(f"Aviso: não foi possível gravar {caminho.name}: {erro}", file=sys.stderr)
 
 
 ROTULO_ORIGEM = {
@@ -2430,16 +2494,6 @@ def emitir_guia(
                         resultado.numero_recibo = recibo_anterior
                         resultado.situacao = anterior["situacao"]
                         resultado.guias = anterior["guias"]
-                        _registrar_no_indice(
-                            config,
-                            ambiente,
-                            dados.chave,
-                            favorecida,
-                            recibo_anterior,
-                            guias_ok[0],
-                            dados.valor_mercadoria,
-                            dados.valor_cte,
-                        )
                         resultado.retorno_path = _salvar(
                             config.pasta_temporarios / f"{base}_resultado.xml", anterior["xml"]
                         )
@@ -2856,16 +2910,6 @@ def emitir_guia(
                 resultado.sucesso = False
             else:
                 resultado.sucesso = True
-                _registrar_no_indice(
-                    config,
-                    ambiente,
-                    dados.chave,
-                    favorecida,
-                    resultado.numero_recibo or "",
-                    guias_validas[0] if guias_validas else {},
-                    dados.valor_mercadoria,
-                    dados.valor_cte,
-                )
 
             if resultado.situacao["codigo"] == "403":
                 resultado.avisos.append(
@@ -2943,8 +2987,13 @@ def baixar_pdf_recibo(
     municipio_nome: str = "",
     gerar_local: bool = True,
     conferir: bool = True,
+    cliente: ClienteGNRE | None = None,
 ) -> ResultadoEmissao:
-    """Consulta um recibo já recebido e grava o PDF, sem reenviar o lote."""
+    """Consulta um recibo já recebido e grava o PDF, sem reenviar o lote.
+
+    ``cliente`` reaproveita a sessão mTLS de quem já está consultando (o painel
+    de acompanhamento), evitando um handshake novo a cada consulta.
+    """
     if config is None:
         config = carregar_config()
     ambiente = str(ambiente or config.ambiente)
@@ -2962,17 +3011,21 @@ def baixar_pdf_recibo(
     resultado.numero_recibo = recibo
     base = f"GNRE_recibo_{recibo}_{datetime.now():%Y%m%d_%H%M%S}"
     try:
-        registrar("Carregando certificado digital...")
-        cert = carregar_certificado(config.caminho_pfx, config.senha)
-        with ClienteGNRE(
-            cert,
-            ambiente=ambiente,
-            timeout=config.timeout,
-            verificar_ssl=config.verificar_ssl,
-            log=registrar,
-        ) as cliente:
+        if cliente is None:
+            registrar("Carregando certificado digital...")
+            cert = carregar_certificado(config.caminho_pfx, config.senha)
+            gerenciador = ClienteGNRE(
+                cert,
+                ambiente=ambiente,
+                timeout=config.timeout,
+                verificar_ssl=config.verificar_ssl,
+                log=registrar,
+            )
+        else:
+            gerenciador = nullcontext(cliente)
+        with gerenciador as cli:
             registrar(f"Consultando o recibo {recibo} na {NOME_AMBIENTE[ambiente]}...")
-            consulta = cliente.consultar_lote(
+            consulta = cli.consultar_lote(
                 recibo, incluir_pdf=False, timeout=min(config.timeout, 60)
             )
             resultado.situacao = consulta["situacao"]
@@ -2999,7 +3052,7 @@ def baixar_pdf_recibo(
             limite_pdf = min(config.timeout, 45)
             for tentativa in range(1, 4):
                 try:
-                    consulta_pdf = cliente.consultar_lote(
+                    consulta_pdf = cli.consultar_lote(
                         recibo, incluir_pdf=True, timeout=limite_pdf
                     )
                 except ErroGNRE as erro:

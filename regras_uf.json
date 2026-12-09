@@ -146,6 +146,12 @@
     },
     "campos_extras_producao": {
       "95": "{chave}"
+    },
+    "documento_tipo_preferido": "23",
+    "fallback": {
+      "tipos_documento": [
+        "23"
+      ]
     }
   },
   "AP": {
@@ -207,11 +213,14 @@
     "receita": "100030",
     "campos_extras_producao": {
       "120": "{chave}"
+    },
+    "campos_extras": {
+      "149": "{chave}"
     }
   },
   "MT": {
     "receita": "100030",
-    "detalhamento": "000100",
+    "detalhamento": "000024",
     "documento_tipo_preferido": "23",
     "campos_extras": {},
     "campos_extras_producao": {},
@@ -241,7 +250,8 @@
       "versoes_xml": [
         "2.00"
       ]
-    }
+    },
+    "detalhamento_producao": "000100"
   },
   "RJ": {
     "receita": "100030",
@@ -275,6 +285,26 @@
       ],
       "versoes_xml": [
         "2.00"
+      ]
+    }
+  },
+  "CE": {
+    "receita": "100030",
+    "campos_extras_producao": {
+      "104": "{chave}"
+    }
+  },
+  "PE": {
+    "receita": "100030",
+    "detalhamento": "000086"
+  },
+  "RN": {
+    "receita": "100030",
+    "detalhamento": "000086",
+    "documento_tipo_preferido": "23",
+    "fallback": {
+      "tipos_documento": [
+        "23"
       ]
     }
   }

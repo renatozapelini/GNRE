@@ -41,9 +41,116 @@ def normalizar(texto: str | None) -> str:
     return re.sub(r"\s+", " ", texto).strip().upper()
 
 
+CORTINA_CAPTCHA_JS = r"""
+() => {
+  if (window.__gnreCortina) return true;
+  const painel = (id) => {
+    const d = document.createElement('div');
+    d.id = 'gnre-cortina-' + id;
+    d.style.cssText = 'position:fixed;margin:0;padding:0;border:0;'
+      + 'z-index:2147483646;background:#101010;pointer-events:auto;';
+    d.addEventListener('wheel', (e) => e.preventDefault(), {passive: false});
+    document.documentElement.appendChild(d);
+    return d;
+  };
+  const topo = painel('topo'), baixo = painel('baixo');
+  const esq = painel('esq'), dir = painel('dir');
+  const dica = document.createElement('div');
+  dica.textContent = 'Resolva o reCAPTCHA para continuar';
+  dica.style.cssText = 'position:fixed;z-index:2147483647;color:#F2F2F2;'
+    + 'font:600 14px Segoe UI,Arial;pointer-events:none;';
+  document.documentElement.appendChild(dica);
+  const marca = document.createElement('div');
+  marca.id = 'gnre-cortina';
+  marca.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;'
+    + 'z-index:2147483645;pointer-events:none;';
+  document.documentElement.appendChild(marca);
+
+  const visivel = (el) => {
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 30 && r.height > 30 && r.bottom > 0 && r.right > 0;
+  };
+  const alvo = () => {
+    let r = null;
+    for (const f of document.querySelectorAll('iframe')) {
+      const s = (f.src || '') + ' ' + (f.getAttribute('title') || '');
+      if (!/recaptcha|hcaptcha/i.test(s) || !visivel(f)) continue;
+      const b = f.getBoundingClientRect();
+      if (!r) r = {left: b.left, top: b.top, right: b.right, bottom: b.bottom};
+      else {
+        r.left = Math.min(r.left, b.left); r.top = Math.min(r.top, b.top);
+        r.right = Math.max(r.right, b.right); r.bottom = Math.max(r.bottom, b.bottom);
+      }
+    }
+    if (r) return r;
+    for (const c of document.querySelectorAll('.g-recaptcha, .h-captcha')) {
+      if (c.closest('.grecaptcha-badge') || !visivel(c)) continue;
+      const b = c.getBoundingClientRect();
+      return {left: b.left, top: b.top, right: b.right, bottom: b.bottom};
+    }
+    return null;
+  };
+
+  const ajustar = () => {
+    const r = alvo();
+    if (!r) {
+      // Desafio saiu da tela: cobre tudo até o fluxo encerrar ou recolher.
+      topo.style.display = 'block';
+      baixo.style.display = 'none';
+      esq.style.display = 'none';
+      dir.style.display = 'none';
+      topo.style.left = '0px'; topo.style.top = '0px';
+      topo.style.width = '100vw'; topo.style.height = '100vh';
+      dica.style.display = 'none';
+      return;
+    }
+    const m = 8;
+    const L = Math.max(0, r.left - m), T = Math.max(0, r.top - m);
+    const R = Math.min(window.innerWidth, r.right + m);
+    const B = Math.min(window.innerHeight, r.bottom + m);
+    topo.style.display = baixo.style.display = 'block';
+    esq.style.display = dir.style.display = 'block';
+    topo.style.left = '0px'; topo.style.top = '0px';
+    topo.style.width = '100vw'; topo.style.height = Math.max(0, T) + 'px';
+    baixo.style.left = '0px'; baixo.style.top = B + 'px';
+    baixo.style.width = '100vw';
+    baixo.style.height = Math.max(0, window.innerHeight - B) + 'px';
+    esq.style.left = '0px'; esq.style.top = T + 'px';
+    esq.style.width = Math.max(0, L) + 'px';
+    esq.style.height = Math.max(0, B - T) + 'px';
+    dir.style.left = R + 'px'; dir.style.top = T + 'px';
+    dir.style.width = Math.max(0, window.innerWidth - R) + 'px';
+    dir.style.height = Math.max(0, B - T) + 'px';
+    dica.style.display = 'block';
+    dica.style.left = Math.max(8, L) + 'px';
+    dica.style.top = Math.max(6, T - 26) + 'px';
+  };
+  window.__gnreCortina = setInterval(ajustar, 300);
+  ajustar();
+  return true;
+}
+"""
+
+REMOVER_CORTINA_JS = r"""
+() => {
+  if (window.__gnreCortina) {
+    clearInterval(window.__gnreCortina);
+    window.__gnreCortina = null;
+  }
+  for (const el of document.querySelectorAll('[id^="gnre-cortina"]')) el.remove();
+  return true;
+}
+"""
+
+
 class BaseAdapter:
     uf = ""
     nome = ""
+    # Adapter que sobe XML/arquivo não precisa de janela: roda headless e só
+    # abre o navegador se o portal pedir captcha (retentativa do runner).
+    oculto_headless = False
 
     def __init__(self, config: dict, log: Callable[[str, str], None] | None = None):
         self.config = config
@@ -242,6 +349,111 @@ class BaseAdapter:
             )
         )
 
+    def _centralizar_janela(self, page: Page) -> None:
+        """Traz a janela do navegador para o centro da tela, em tamanho normal."""
+        try:
+            tela = page.evaluate(
+                "() => ({w: screen.availWidth, h: screen.availHeight})"
+            )
+        except Exception:
+            tela = {"w": 1366, "h": 768}
+        try:
+            sessao = page.context.new_cdp_session(page)
+            janela = sessao.send("Browser.getWindowForTarget")
+            limites = janela.get("bounds") or {}
+            largura = min(
+                int(limites.get("width") or 1200), max(640, int(tela["w"]) - 80)
+            )
+            altura = min(
+                int(limites.get("height") or 820), max(480, int(tela["h"]) - 80)
+            )
+            esquerda = max(0, (int(tela["w"]) - largura) // 2)
+            topo = max(0, (int(tela["h"]) - altura) // 2)
+            # A janela está fora da tela (-32000) e normal: centralizar (com ou
+            # sem a cortina do captcha, conforme o momento).
+            sessao.send(
+                "Browser.setWindowBounds",
+                {"windowId": janela["windowId"], "bounds": {"windowState": "normal"}},
+            )
+            sessao.send(
+                "Browser.setWindowBounds",
+                {
+                    "windowId": janela["windowId"],
+                    "bounds": {
+                        "left": esquerda,
+                        "top": topo,
+                        "width": largura,
+                        "height": altura,
+                        "windowState": "normal",
+                    },
+                },
+            )
+            sessao.detach()
+        except Exception:
+            pass
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        try:
+            import winsound
+
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        except Exception:
+            pass
+
+    def _exibir_somente_captcha(self, page: Page) -> None:
+        """Mostra a janela já com o portal mascarado, deixando ver só o captcha.
+
+        A tentativa automática roda fora da tela (o usuário não vê o formulário
+        sendo preenchido). Quando o desafio aparece, a máscara cobre a página,
+        a janela é centralizada e o usuário interage apenas com o reCAPTCHA.
+        """
+        try:
+            page.evaluate(CORTINA_CAPTCHA_JS)
+        except Exception:
+            pass
+        self._centralizar_janela(page)
+
+    def mostrar_navegador(self, page: Page) -> None:
+        """Força o navegador INTEIRO na tela, sem cortina.
+
+        Usado quando o portal recusa o captcha: a segunda tentativa precisa do
+        formulário à vista, e não só do quadro do desafio.
+        """
+        self.config["captcha_somente"] = False
+        try:
+            page.evaluate(REMOVER_CORTINA_JS)
+        except Exception:
+            pass
+        self._centralizar_janela(page)
+
+    def _recolher_captcha(self, page: Page) -> None:
+        try:
+            page.evaluate(REMOVER_CORTINA_JS)
+        except Exception:
+            pass
+        # Terminado o desafio, a janela volta para fora da tela (sem minimizar:
+        # minimizada o Chromium estrangula timers e a máscara do portal passa a
+        # embaralhar a digitação dos campos seguintes).
+        try:
+            sessao = page.context.new_cdp_session(page)
+            janela = sessao.send("Browser.getWindowForTarget")
+            sessao.send(
+                "Browser.setWindowBounds",
+                {
+                    "windowId": janela["windowId"],
+                    "bounds": {
+                        "left": -32000,
+                        "top": -32000,
+                        "windowState": "normal",
+                    },
+                },
+            )
+            sessao.detach()
+        except Exception:
+            pass
+
     def aguardar_captcha(
         self,
         page: Page,
@@ -258,49 +470,58 @@ class BaseAdapter:
         if not self.modo_visivel:
             return False
 
+        somente = bool(self.config.get("captcha_somente"))
+        if somente:
+            self._exibir_somente_captcha(page)
+        else:
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+
         timeout_ms = int(self.config.get("captcha_timeout_ms", 300000))
         segundos = max(1, timeout_ms // 1000)
-        try:
-            page.bring_to_front()
-        except Exception:
-            pass
         self.log(
             f"{self.uf}: {mensagem_usuario} (aguardando até {segundos}s).",
             "aviso",
         )
 
-        limite = time.monotonic() + timeout_ms / 1000.0
-        while time.monotonic() < limite:
-            if self.pagina_fechada(page):
-                raise FalhaPortal(
-                    f"{self.uf}: o navegador foi fechado antes de concluir o captcha ({etapa})."
-                )
-            try:
-                if concluido():
-                    self.log(
-                        f"{self.uf}: captcha concluído; continuando emissão.",
-                        "passo",
+        try:
+            limite = time.monotonic() + timeout_ms / 1000.0
+            while time.monotonic() < limite:
+                if self.pagina_fechada(page):
+                    raise FalhaPortal(
+                        f"{self.uf}: o navegador foi fechado antes de concluir o captcha ({etapa})."
                     )
-                    return True
-            except Exception as erro:
-                if self.pagina_fechada(page) or "closed" in str(erro).lower():
-                    raise FalhaPortal(
-                        f"{self.uf}: o navegador foi fechado antes de concluir o captcha ({etapa})."
-                    ) from erro
-            if abortar is not None:
                 try:
-                    if abortar():
-                        return False
-                except Exception:
-                    pass
-            try:
-                page.wait_for_timeout(400)
-            except Exception as erro:
-                if self.pagina_fechada(page) or "closed" in str(erro).lower():
-                    raise FalhaPortal(
-                        f"{self.uf}: o navegador foi fechado antes de concluir o captcha ({etapa})."
-                    ) from erro
-        return False
+                    if concluido():
+                        self.log(
+                            f"{self.uf}: captcha concluído; continuando emissão.",
+                            "passo",
+                        )
+                        return True
+                except Exception as erro:
+                    if self.pagina_fechada(page) or "closed" in str(erro).lower():
+                        raise FalhaPortal(
+                            f"{self.uf}: o navegador foi fechado antes de concluir o captcha ({etapa})."
+                        ) from erro
+                if abortar is not None:
+                    try:
+                        if abortar():
+                            return False
+                    except Exception:
+                        pass
+                try:
+                    page.wait_for_timeout(400)
+                except Exception as erro:
+                    if self.pagina_fechada(page) or "closed" in str(erro).lower():
+                        raise FalhaPortal(
+                            f"{self.uf}: o navegador foi fechado antes de concluir o captcha ({etapa})."
+                        ) from erro
+            return False
+        finally:
+            if somente and not self.pagina_fechada(page):
+                self._recolher_captcha(page)
 
     def falhar_captcha(
         self,

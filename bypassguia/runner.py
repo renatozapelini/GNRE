@@ -11,7 +11,13 @@ from typing import Callable
 
 from playwright.sync_api import sync_playwright
 
-from .adapters import CaptchaRequerido, DivergenciaGuia, FalhaPortal, adapter_para
+from .adapters import (
+    CaptchaRequerido,
+    DivergenciaGuia,
+    FalhaPortal,
+    adapter_para,
+    adapter_portal_gnre,
+)
 from .config import carregar
 from .models import Guia
 from .navegador import NavegadorAusente, instalado
@@ -50,7 +56,14 @@ class Runner:
         self.log: Log = log or _sem_log
         self.saida_dir = Path(saida_dir) if saida_dir else SAIDA_DIR
 
-    def processar(self, caminho: str | Path, modo_visivel: bool | None = None) -> Entrega:
+    def processar(
+        self,
+        caminho: str | Path,
+        modo_visivel: bool | None = None,
+        nacional: bool = False,
+        vencimento=None,
+        pagamento=None,
+    ) -> Entrega:
         caminho = Path(caminho)
         try:
             guia = ler_xml(caminho)
@@ -59,10 +72,17 @@ class Runner:
 
         entrega = Entrega(guia=guia)
         try:
-            adapter = adapter_para(guia.uf, self.config, log=self.log)
+            if nacional:
+                adapter = adapter_portal_gnre(guia.uf, self.config, log=self.log)
+            else:
+                adapter = adapter_para(guia.uf, self.config, log=self.log)
         except FalhaPortal as erro:
             entrega.mensagem = str(erro)
             return entrega
+        if vencimento is not None:
+            adapter.vencimento_override = vencimento
+        if pagamento is not None:
+            adapter.pagamento_override = pagamento
 
         visivel = (
             self.config.get("modo_visivel", False)
@@ -77,9 +97,17 @@ class Runner:
                 entrega.estado = "captcha"
                 entrega.mensagem = str(erro)
                 return entrega
-            self.log("Portal pediu captcha; abrindo o navegador para confirmação.", "aviso")
+            somente = bool(self.config.get("exibir_somente_captcha", True))
+            self.log(
+                "Portal pediu captcha; exibindo somente o reCAPTCHA para confirmação."
+                if somente
+                else "Portal pediu captcha; abrindo o navegador para confirmação.",
+                "aviso",
+            )
             try:
-                resultado = self._executar(adapter, guia, True, entrega)
+                resultado = self._executar(
+                    adapter, guia, True, entrega, captcha_somente=somente
+                )
             except CaptchaRequerido as novo:
                 entrega.estado = "captcha"
                 entrega.mensagem = str(novo)
@@ -99,21 +127,51 @@ class Runner:
         return self._entregar(entrega, resultado)
 
     # ------------------------------------------------------------------ internos
-    def _executar(self, adapter, guia: Guia, visivel: bool, entrega: Entrega):
+    def _executar(
+        self,
+        adapter,
+        guia: Guia,
+        visivel: bool,
+        entrega: Entrega,
+        captcha_somente: bool = False,
+    ):
         if not instalado():
             raise NavegadorAusente(
                 "O navegador do portal não está instalado. Use Opções → "
                 "Instalar navegador do portal."
             )
+        exibir_so = bool(self.config.get("exibir_somente_captcha", True))
+        # Navegador normal (não headless) já aberto fora da tela: o portal é
+        # preenchido sem aparecer e, se pedir captcha, só o desafio é exibido —
+        # sem uma segunda passada de preenchimento.
+        # Adapters que sobem XML (SP) rodam 100% ocultos em headless; se o
+        # portal pedir captcha, a retentativa visível abaixo mostra a janela.
+        fora_da_tela = (
+            not visivel
+            and exibir_so
+            and bool(self.config.get("navegador_fora_da_tela", True))
+            and not getattr(adapter, "oculto_headless", False)
+        )
+        captcha_somente = captcha_somente or (fora_da_tela and exibir_so)
+        argumentos: list[str] = []
+        if fora_da_tela or captcha_somente:
+            argumentos.append("--window-position=-32000,-32000")
+        if fora_da_tela:
+            argumentos += [
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+            ]
+        mostrar = visivel or fora_da_tela
         with sync_playwright() as playwright:
             try:
                 contexto = playwright.chromium.launch_persistent_context(
                     str(PERFIL_DIR),
                     channel="chromium",
-                    headless=not visivel,
+                    headless=not mostrar,
                     viewport={"width": 1366, "height": 900},
                     locale="pt-BR",
                     accept_downloads=True,
+                    args=argumentos,
                 )
             except Exception as erro:
                 if "Executable doesn't exist" in str(erro):
@@ -123,12 +181,20 @@ class Runner:
                     ) from erro
                 raise
             try:
-                adapter.modo_visivel = visivel
+                adapter.modo_visivel = mostrar
                 paginas = contexto.pages
                 page = paginas[0] if paginas else contexto.new_page()
-                # Na retentativa visível o adapter precisa saber que o
-                # navegador está à vista para aguardar o captcha.
-                adapter.config = {**adapter.config, "modo_visivel": visivel}
+                # A janela fica fora da tela (args -32000) durante todo o
+                # preenchimento. Minimizar foi testado e NÃO serve: o Chromium
+                # estrangula timers e a máscara do portal embaralha a digitação
+                # (CNPJ chegou inválido e o preenchimento levou 141 s).
+                # Na retentativa o adapter precisa saber que o navegador está
+                # à vista e se deve mostrar apenas o quadro do captcha.
+                adapter.config = {
+                    **adapter.config,
+                    "modo_visivel": mostrar,
+                    "captcha_somente": captcha_somente,
+                }
                 return adapter.emitir(page, guia)
             finally:
                 try:

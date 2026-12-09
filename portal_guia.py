@@ -49,10 +49,18 @@ def emitir(
     log=None,
     visivel: bool | None = None,
     saida_dir: Path | None = None,
+    nacional: bool = False,
+    vencimento=None,
+    pagamento=None,
 ) -> ResultadoEmissao:
-    """Emite a guia pelo portal e devolve o resultado no formato do app GNRE."""
+    """Emite a guia pelo portal e devolve o resultado no formato do app GNRE.
+
+    ``nacional=True`` usa o site nacional do GNRE (qualquer UF) em vez do robô
+    estadual de SP/ES/PR.
+    """
     caminho = str(caminho)
-    dados = dados or _dados_cte(caminho)
+    # As informações do CT-e saem sempre do XML, relido agora.
+    dados = _dados_cte(caminho) or dados
     Runner, carregar = _carregar_modulo()
     config = carregar()
     if visivel is not None:
@@ -68,7 +76,12 @@ def emitir(
         log(prefixo + mensagem)
 
     runner = Runner(config=config, log=_log_portal, saida_dir=saida_dir)
-    entrega = runner.processar(caminho)
+    entrega = runner.processar(
+        caminho,
+        nacional=nacional,
+        vencimento=vencimento,
+        pagamento=pagamento,
+    )
 
     resultado = ResultadoEmissao(
         sucesso=entrega.estado == "ok",
@@ -76,6 +89,13 @@ def emitir(
         dados=dados,
         avisos=list(entrega.avisos),
         pdf_path=entrega.pdf,
+        numero_controle=entrega.identificador or "",
+        linha_digitavel=str(entrega.detalhes.get("linha_digitavel") or "")
+        if entrega.detalhes
+        else "",
+        valor=str(entrega.detalhes.get("valor") or "").replace(",", ".").strip()
+        if entrega.detalhes
+        else "",
     )
     if entrega.estado == "ok":
         resultado.pdf_local = True
@@ -95,8 +115,9 @@ def emitir(
             ]
         else:
             resultado.mensagens = [
-                "O portal pediu captcha. Ative 'Portal: navegador visível' no menu "
-                "e emita novamente; o navegador aguardará você concluir o captcha.",
+                "O portal pediu captcha: o navegador abriu automaticamente para "
+                "você resolver, mas o tempo terminou. Emita novamente e conclua a "
+                "verificação na janela do navegador.",
                 entrega.mensagem,
             ]
     else:
