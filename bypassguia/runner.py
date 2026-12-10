@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -37,6 +38,31 @@ INDICE_PATH = DADOS / "emitidas.json"
 
 NAVEGADOR_PADRAO = "firefox"
 NAVEGADOR_ESTADUAL_PADRAO = "chromium"
+
+_CANAIS_FIREFOX = {
+    "firefox": "moz-firefox",
+    "moz-firefox": "moz-firefox",
+    "firefox-beta": "moz-firefox-beta",
+    "moz-firefox-beta": "moz-firefox-beta",
+}
+
+
+def _limpar_estado_perfil(pasta: Path) -> None:
+    """Zera cache e dados locais do perfil antes de abrir o navegador.
+
+    O perfil do robô acumula cache e localStorage entre execuções; depois da
+    queda do portal em 2026-12-10 o formulário passou a não responder a
+    cliques até o perfil ser trocado. Nada aqui é sessão/logado: só sobra
+    de página antiga.
+    """
+    for nome in (
+        "cache2",
+        "startupCache",
+        "shader-cache",
+        "storage",
+        "sessionstore-backups",
+    ):
+        shutil.rmtree(pasta / nome, ignore_errors=True)
 
 Log = Callable[[str, str], None]
 
@@ -187,11 +213,16 @@ class Runner:
 
     # ------------------------------------------------------------------ internos
     def _canal_firefox(self) -> str:
-        """Canal do Firefox oficial; vazio desliga (usa o build do robô)."""
+        """Canal do Firefox oficial; vazio desliga (usa o build do robô).
+
+        O canal ``firefox`` do Playwright é o build embutido (ícone e
+        impressão digital de automação próprios); o Firefox instalado na
+        máquina só é aberto pelo canal ``moz-firefox`` (WebDriver BiDi).
+        """
         canal = str(
             self.config.get("navegador_robo_channel", "firefox") or ""
         ).strip().lower()
-        return canal if canal in {"firefox", "firefox-beta"} else ""
+        return _CANAIS_FIREFOX.get(canal, "")
 
     def _abrir_firefox(self, playwright, mostrar: bool, canal: str):
         opcoes = dict(
@@ -199,15 +230,23 @@ class Runner:
             viewport={"width": 1366, "height": 900},
             locale="pt-BR",
             accept_downloads=True,
-            firefox_user_prefs={"intl.accept_languages": "pt-BR, pt"},
+            firefox_user_prefs={
+                "intl.accept_languages": "pt-BR, pt",
+                # Sem cache HTTP: uma página/JS guardado durante uma queda do
+                # portal deixou o formulário sem responder a cliques.
+                "browser.cache.disk.enable": False,
+                "browser.cache.memory.enable": False,
+            },
         )
         if canal and firefox_oficial():
+            _limpar_estado_perfil(PERFIL_FIREFOX_REAL_DIR)
             try:
                 contexto = playwright.firefox.launch_persistent_context(
                     str(PERFIL_FIREFOX_REAL_DIR), channel=canal, **opcoes
                 )
+                versao = contexto.browser.version if contexto.browser else "?"
                 self.log(
-                    f"Robô no Firefox oficial instalado na máquina ({canal}).",
+                    f"Robô no Firefox instalado na máquina ({canal}, {versao}).",
                     "passo",
                 )
                 return contexto
@@ -219,6 +258,7 @@ class Runner:
                     + "; usando o Firefox do robô.",
                     "aviso",
                 )
+        _limpar_estado_perfil(PERFIL_FIREFOX_DIR)
         return playwright.firefox.launch_persistent_context(
             str(PERFIL_FIREFOX_DIR), **opcoes
         )

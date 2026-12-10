@@ -75,11 +75,55 @@ class AdapterPortalGNRE(BaseAdapter):
                 if not dialogo.is_visible():
                     continue
                 texto = " ".join(dialogo.inner_text().split())
-                if texto and "Validando" not in texto and "Carregando" not in texto:
+                if (
+                    texto
+                    and "Validando" not in texto
+                    and "Carregando" not in texto
+                    and "pix" not in texto.lower()
+                ):
                     return texto
         except Exception:
             pass
         return ""
+
+    def _dialogo_pix(self, page) -> str:
+        """Modal de pagamento PIX: aparece quando a guia foi emitida.
+
+        O portal mostra "Pagar / Copiar código PIX / Fechar" ao gerar a guia
+        (MG, 2026-12-10); tratar esse modal como recusa abortava a emissão
+        depois de a guia já existir no site.
+        """
+        try:
+            for dialogo in page.locator(".ui-dialog").all():
+                if not dialogo.is_visible():
+                    continue
+                texto = " ".join(dialogo.inner_text().split())
+                if "pix" in texto.lower():
+                    return texto
+        except Exception:
+            pass
+        return ""
+
+    def _fechar_pix(self, page) -> None:
+        if not self._dialogo_pix(page):
+            return
+        try:
+            botao = page.locator(".ui-dialog button:has-text('Fechar')").first
+            if botao.count() and botao.is_visible():
+                botao.click(timeout=5000)
+                page.wait_for_timeout(400)
+                return
+        except PlaywrightError:
+            pass
+        try:
+            page.evaluate(
+                "() => { document.querySelectorAll('.ui-dialog').forEach((d) => {"
+                " if (d.innerText.toLowerCase().includes('pix')) {"
+                " const b = d.querySelector('button'); if (b) b.click(); } }); }"
+            )
+        except PlaywrightError:
+            pass
+        page.wait_for_timeout(400)
 
     def _clicar(self, page, seletor: str) -> None:
         try:
@@ -90,6 +134,46 @@ class AdapterPortalGNRE(BaseAdapter):
                 ".forEach((e) => e.remove())"
             )
             page.click(seletor, force=True)
+
+    def _habilitado(self, page, seletor: str, timeout_ms: int = 15000) -> bool:
+        try:
+            page.wait_for_function(
+                "s => { const e = document.querySelector(s);"
+                " return !!e && !e.disabled; }",
+                arg=seletor,
+                timeout=timeout_ms,
+            )
+            return True
+        except PlaywrightTimeout:
+            return False
+
+    def _garantir_marcado(self, page, seletor: str, rotulo: str) -> None:
+        """Marca o rádio e confere; clique coberto por cortina vai por JS."""
+        try:
+            if page.locator(seletor).first.is_checked():
+                return
+        except PlaywrightError:
+            pass
+        self._clicar(page, seletor)
+        try:
+            if page.locator(seletor).first.is_checked():
+                return
+        except PlaywrightError:
+            pass
+        page.evaluate(
+            "s => { const e = document.querySelector(s);"
+            " if (e) { e.click();"
+            " e.dispatchEvent(new Event('change', { bubbles: true })); } }",
+            seletor,
+        )
+        try:
+            if not page.locator(seletor).first.is_checked():
+                raise FalhaPortal(
+                    f"{self.uf}: o site não aceitou a opção {rotulo}; "
+                    "a guia não foi enviada."
+                )
+        except PlaywrightError:
+            pass
 
     def _digitar(
         self, page, seletor: str, texto: str, atraso: int = 3
@@ -371,6 +455,13 @@ class AdapterPortalGNRE(BaseAdapter):
         if emitente.ie and emitente.uf == guia.uf:
             self._clicar(page, "#optInscrito")
             self._ok(page)
+            self._garantir_marcado(page, "#optInscrito", "inscrito")
+            if not self._habilitado(page, "#inscricaoEstadualEmitente"):
+                self.diagnostico(page, "ie_desabilitada")
+                raise FalhaPortal(
+                    f"{self.uf}: o site não liberou a inscrição estadual do "
+                    "emitente; nada foi preenchido nem validado."
+                )
             self._digitar_conferindo_digitos(
                 page, "#inscricaoEstadualEmitente", emitente.ie,
                 "inscrição estadual do emitente",
@@ -378,7 +469,23 @@ class AdapterPortalGNRE(BaseAdapter):
         else:
             self._clicar(page, "#optNaoInscrito")
             self._ok(page)
-            self._clicar(page, "#tipoCNPJ" if emitente.cnpj else "#tipoCPF")
+            self._garantir_marcado(page, "#optNaoInscrito", "não inscrito")
+            tipo = "#tipoCNPJ" if emitente.cnpj else "#tipoCPF"
+            self._clicar(page, tipo)
+            self._ok(page)
+            if not self._habilitado(page, "#documentoEmitente"):
+                page.evaluate(
+                    "s => { const e = document.querySelector(s);"
+                    " if (e) { e.click();"
+                    " e.dispatchEvent(new Event('change', { bubbles: true })); } }",
+                    tipo,
+                )
+                if not self._habilitado(page, "#documentoEmitente", 10000):
+                    self.diagnostico(page, "emitente_desabilitado")
+                    raise FalhaPortal(
+                        f"{self.uf}: o site não liberou o documento do "
+                        "emitente; nada foi preenchido nem validado."
+                    )
             self._digitar_conferindo_digitos(
                 page, "#documentoEmitente", emitente.documento,
                 "documento do emitente",
@@ -457,6 +564,8 @@ class AdapterPortalGNRE(BaseAdapter):
         while time.monotonic() < limite:
             if self.ativo(page, "#baixar"):
                 return "ok"
+            if self._dialogo_pix(page):
+                return "pix"
             erro = self._erro_dialogo(page)
             if erro:
                 return "erro:" + erro
@@ -542,6 +651,11 @@ class AdapterPortalGNRE(BaseAdapter):
             estado = self._aguardar(page, 60)
         if estado == "ok":
             return
+        if estado == "pix":
+            # Guia emitida: o portal abriu o PIX. Fecha o modal e segue para
+            # o PDF; antes isso era lido como recusa e a guia ficava sem PDF.
+            self._fechar_pix(page)
+            return
         if estado.startswith("erro:"):
             self._diagnosticar_erro(page)
             raise FalhaPortal(f"{self.uf}: o site recusou a guia — {estado[5:]}")
@@ -569,6 +683,8 @@ class AdapterPortalGNRE(BaseAdapter):
             if "/guia/resultado" in page.url:
                 # O portal já saiu do formulário (validou): o que veio no
                 # resultado é decidido pelo _validar, não pela espera do captcha.
+                return True
+            if self._dialogo_pix(page):
                 return True
             erro = self._erro_dialogo(page)
             if erro:
@@ -609,6 +725,8 @@ class AdapterPortalGNRE(BaseAdapter):
             self.falhar_captcha(
                 page, "validar", f"{self.uf}: o reCAPTCHA não foi resolvido a tempo."
             )
+        if self._dialogo_pix(page):
+            self._fechar_pix(page)
         erro = self._erro_dialogo(page)
         if erro:
             self._diagnosticar_erro(page)
@@ -630,6 +748,8 @@ class AdapterPortalGNRE(BaseAdapter):
         )
 
     def _baixar(self, page) -> bytes:
+        # O modal de PIX cobre a página depois de a guia ser emitida.
+        self._fechar_pix(page)
         # Caminho antigo: alguns fluxos baixam o arquivo direto pelo botão.
         try:
             with page.expect_download(timeout=15000) as baixado:
