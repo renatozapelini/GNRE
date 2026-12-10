@@ -265,6 +265,27 @@ class BaseAdapter:
         except Exception:
             return False
 
+    def ativo(self, page: Page, seletor: str) -> bool:
+        """Visível E habilitado: o portal mostra botões desabilitados enquanto
+        carrega os dados da guia, e clicar num deles não faz nada."""
+        try:
+            return bool(
+                page.evaluate(
+                    """(s) => {
+                        const el = document.querySelector(s);
+                        if (!el) return false;
+                        const st = getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden')
+                            return false;
+                        if (el.disabled) return false;
+                        return el.getBoundingClientRect().width > 0;
+                    }""",
+                    seletor,
+                )
+            )
+        except Exception:
+            return False
+
     def esperar_texto(self, page: Page, texto: str, timeout: int | None = None) -> None:
         timeout = timeout or self._cfg("espera_portal_ms", 25000)
         try:

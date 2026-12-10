@@ -455,7 +455,7 @@ class AdapterPortalGNRE(BaseAdapter):
         """Espera a validação; devolve ok, captcha, erro:<texto> ou tempo."""
         limite = time.monotonic() + segundos
         while time.monotonic() < limite:
-            if self.visivel(page, "#baixar"):
+            if self.ativo(page, "#baixar"):
                 return "ok"
             erro = self._erro_dialogo(page)
             if erro:
@@ -498,12 +498,46 @@ class AdapterPortalGNRE(BaseAdapter):
             page.wait_for_timeout(500)
         return False
 
+    def _clicar_validar(self, page) -> None:
+        """Clica Validar mesmo com cortina/overlay sobre o botão.
+
+        A cortina do captcha e overlays do portal interceptam o clique do
+        mouse (o Playwright passa 20 s tentando e desiste, mesmo quando o
+        portal navega). Nesse caso o clique vai por JavaScript, que ignora
+        a camada de cima; navegar para o resultado conta como sucesso.
+        """
+        try:
+            self.clicar(page, "#validar")
+            return
+        except PlaywrightTimeout:
+            if "/guia/resultado" in page.url:
+                return
+        try:
+            page.evaluate(
+                "() => { const el = document.querySelector('#validar');"
+                " if (el) el.click(); }"
+            )
+        except PlaywrightError:
+            pass
+
+    def _resultado_vazio(self, page) -> str:
+        if "/guia/resultado" in page.url and not self.ativo(page, "#baixar"):
+            self.diagnostico(page, "validacao_lenta")
+            return (
+                f"{self.uf}: o portal abriu a página de resultado, mas não "
+                "gerou a guia (Baixar PDF desabilitado); não reenviei."
+            )
+        return ""
+
     def _validar(self, page) -> None:
         # Depois daqui o portal emite a guia: uma nova tentativa duplicaria.
         self.submeteu = True
-        self.clicar(page, "#validar")
+        self._clicar_validar(page)
         estado = self._aguardar(page, 40)
         if estado == "tempo":
+            vazio = self._resultado_vazio(page)
+            if vazio:
+                raise FalhaPortal(vazio)
             # Portal lento: mais uma janela antes de concluir que travou.
             estado = self._aguardar(page, 60)
         if estado == "ok":
@@ -512,6 +546,9 @@ class AdapterPortalGNRE(BaseAdapter):
             self._diagnosticar_erro(page)
             raise FalhaPortal(f"{self.uf}: o site recusou a guia — {estado[5:]}")
         if estado == "tempo":
+            vazio = self._resultado_vazio(page)
+            if vazio:
+                raise FalhaPortal(vazio)
             # Sem captcha e sem confirmação: não reenviar (evita guia dupla).
             self.diagnostico(page, "validacao_lenta")
             raise FalhaPortal(
@@ -527,7 +564,11 @@ class AdapterPortalGNRE(BaseAdapter):
         controle = {"clicou": False}
 
         def concluido() -> bool:
-            if self.visivel(page, "#baixar"):
+            if self.ativo(page, "#baixar"):
+                return True
+            if "/guia/resultado" in page.url:
+                # O portal já saiu do formulário (validou): o que veio no
+                # resultado é decidido pelo _validar, não pela espera do captcha.
                 return True
             erro = self._erro_dialogo(page)
             if erro:
@@ -542,7 +583,15 @@ class AdapterPortalGNRE(BaseAdapter):
             if not controle["clicou"]:
                 controle["clicou"] = True
                 try:
-                    self.clicar(page, "#validar")
+                    if self.config.get("captcha_somente"):
+                        # A cortina cobre o botão; o token já está na página,
+                        # então o clique por JavaScript é suficiente e direto.
+                        page.evaluate(
+                            "() => { const el = document.querySelector('#validar');"
+                            " if (el) el.click(); }"
+                        )
+                    else:
+                        self._clicar_validar(page)
                 except Exception:
                     controle["clicou"] = False
             return False
@@ -564,28 +613,55 @@ class AdapterPortalGNRE(BaseAdapter):
         if erro:
             self._diagnosticar_erro(page)
             raise FalhaPortal(f"{self.uf}: o site recusou a guia — {erro}")
-        self.esperar(page, "#baixar", timeout=60000)
+        limite = time.monotonic() + 60
+        while time.monotonic() < limite:
+            if self.ativo(page, "#baixar"):
+                return
+            if self.pagina_fechada(page):
+                raise FalhaPortal(
+                    f"{self.uf}: o navegador foi fechado antes de liberar o PDF."
+                )
+            page.wait_for_timeout(500)
+        vazio = self._resultado_vazio(page)
+        if vazio:
+            raise FalhaPortal(vazio)
+        raise FalhaPortal(
+            f"{self.uf}: o site não liberou o PDF (Baixar PDF não habilitou)."
+        )
 
     def _baixar(self, page) -> bytes:
+        # Caminho antigo: alguns fluxos baixam o arquivo direto pelo botão.
         try:
-            with page.expect_download(timeout=30000) as baixado:
+            with page.expect_download(timeout=15000) as baixado:
                 self.clicar(page, "#baixar")
             return Path(baixado.value.path()).read_bytes()
-        except PlaywrightTimeout:
+        except (PlaywrightTimeout, PlaywrightError):
             pass
+        # No portal atual o botão abre um modal com o PDF num iframe
+        # (src "baixar/<arquivo>"); o endereço pode levar alguns segundos.
         url_pdf = ""
-        for _ in range(20):
+        limite = time.monotonic() + 30
+        while time.monotonic() < limite and not url_pdf:
             url_pdf = page.evaluate(
                 """() => {
-                    const itens = Array.from(
-                        document.querySelectorAll('iframe, embed, object')
-                    ).map((e) => e.src || e.data || '');
-                    return itens.find((s) => s && s.includes('baixar')) || '';
+                    const urls = [];
+                    const varrer = (raiz) => {
+                        raiz.querySelectorAll('iframe, embed, object').forEach((e) => {
+                            const s = e.src || e.data || '';
+                            if (!s) return;
+                            if (s.includes('baixar') || /\\.pdf(\\?|$)/i.test(s))
+                                urls.push(s);
+                        });
+                        raiz.querySelectorAll('*').forEach((e) => {
+                            if (e.shadowRoot) varrer(e.shadowRoot);
+                        });
+                    };
+                    varrer(document);
+                    return urls[0] || '';
                 }"""
             )
-            if url_pdf:
-                break
-            page.wait_for_timeout(300)
+            if not url_pdf:
+                page.wait_for_timeout(500)
         if not url_pdf:
             href = page.evaluate(
                 """() => {
@@ -599,9 +675,16 @@ class AdapterPortalGNRE(BaseAdapter):
         if not url_pdf:
             self.diagnostico(page, "download_pdf")
             raise FalhaPortal(
-                f"{self.uf}: a guia validou, mas o site não entregou o PDF."
+                f"{self.uf}: a guia validou, mas o site não abriu o PDF."
             )
-        resposta = page.request.get(url_pdf, timeout=60000)
+        alvo = urljoin(page.url, url_pdf)
+        try:
+            resposta = page.request.get(alvo, timeout=60000)
+        except PlaywrightError as erro:
+            self.diagnostico(page, "download_pdf")
+            raise FalhaPortal(
+                f"{self.uf}: o download do PDF do site falhou ({erro})."
+            ) from erro
         if not resposta.ok:
             self.diagnostico(page, "download_pdf")
             if resposta.status >= 500:
@@ -612,7 +695,13 @@ class AdapterPortalGNRE(BaseAdapter):
             raise FalhaPortal(
                 f"{self.uf}: o download do PDF falhou (HTTP {resposta.status})."
             )
-        return resposta.body()
+        corpo = resposta.body()
+        if not corpo.startswith(b"%PDF"):
+            self.diagnostico(page, "download_pdf")
+            raise FalhaPortal(
+                f"{self.uf}: o endereço do PDF no site não devolveu um PDF."
+            )
+        return corpo
 
     @staticmethod
     def _numeros_pdf(pdf: bytes) -> tuple[str, str]:

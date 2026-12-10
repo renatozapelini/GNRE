@@ -47,6 +47,18 @@ def revisao(nome: str = "chromium") -> str | None:
     return None
 
 
+def firefox_oficial() -> str | None:
+    """Caminho do Firefox instalado de verdade (usado como canal do Playwright)."""
+    for chave in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+        base = os.environ.get(chave)
+        if not base:
+            continue
+        exe = Path(base) / "Mozilla Firefox" / "firefox.exe"
+        if exe.is_file():
+            return str(exe)
+    return None
+
+
 def instalado(nome: str = "chromium") -> bool:
     raiz = pasta()
     esperada = revisao(nome)

@@ -21,8 +21,15 @@ from .adapters import (
 )
 from .config import carregar
 from .models import Guia
-from .navegador import NavegadorAusente, instalado
-from .paths import DADOS, LOG_DIR, PERFIL_DIR, PERFIL_FIREFOX_DIR, SAIDA_DIR
+from .navegador import NavegadorAusente, firefox_oficial, instalado
+from .paths import (
+    DADOS,
+    LOG_DIR,
+    PERFIL_DIR,
+    PERFIL_FIREFOX_DIR,
+    PERFIL_FIREFOX_REAL_DIR,
+    SAIDA_DIR,
+)
 from .pdfcheck import carimbar_nao_pague, conferir_pdf
 from .xml_reader import ErroXML, ler_xml
 
@@ -179,6 +186,43 @@ class Runner:
             return tentar()
 
     # ------------------------------------------------------------------ internos
+    def _canal_firefox(self) -> str:
+        """Canal do Firefox oficial; vazio desliga (usa o build do robô)."""
+        canal = str(
+            self.config.get("navegador_robo_channel", "firefox") or ""
+        ).strip().lower()
+        return canal if canal in {"firefox", "firefox-beta"} else ""
+
+    def _abrir_firefox(self, playwright, mostrar: bool, canal: str):
+        opcoes = dict(
+            headless=not mostrar,
+            viewport={"width": 1366, "height": 900},
+            locale="pt-BR",
+            accept_downloads=True,
+            firefox_user_prefs={"intl.accept_languages": "pt-BR, pt"},
+        )
+        if canal and firefox_oficial():
+            try:
+                contexto = playwright.firefox.launch_persistent_context(
+                    str(PERFIL_FIREFOX_REAL_DIR), channel=canal, **opcoes
+                )
+                self.log(
+                    f"Robô no Firefox oficial instalado na máquina ({canal}).",
+                    "passo",
+                )
+                return contexto
+            except Exception as erro:
+                primeira = str(erro).strip().splitlines()[0][:160] if str(erro) else ""
+                self.log(
+                    "Firefox oficial indisponível"
+                    + (f" ({primeira})" if primeira else "")
+                    + "; usando o Firefox do robô.",
+                    "aviso",
+                )
+        return playwright.firefox.launch_persistent_context(
+            str(PERFIL_FIREFOX_DIR), **opcoes
+        )
+
     def _navegador(self, nacional: bool = True) -> str:
         # Site nacional: Firefox (decisão 2026-12-09). Portais estaduais:
         # Chromium, que preenche os vue-multiselect do GR-PR sem os timeouts
@@ -200,7 +244,9 @@ class Runner:
         nacional: bool = True,
     ):
         navegador = self._navegador(nacional)
-        if not instalado(navegador):
+        canal_ff = self._canal_firefox() if navegador == "firefox" else ""
+        oficial = bool(canal_ff and firefox_oficial())
+        if not oficial and not instalado(navegador):
             raise NavegadorAusente(
                 f"O navegador do portal ({navegador}) não está instalado. Use "
                 "o menu Portal: instalar navegador."
@@ -233,16 +279,7 @@ class Runner:
                     # O Firefox não aceita --window-position nem CDP: a janela
                     # é criada normal e movida para fora da tela pela API do
                     # Windows (bypassguia.janela), logo após abrir.
-                    contexto = playwright.firefox.launch_persistent_context(
-                        str(PERFIL_FIREFOX_DIR),
-                        headless=not mostrar,
-                        viewport={"width": 1366, "height": 900},
-                        locale="pt-BR",
-                        accept_downloads=True,
-                        firefox_user_prefs={
-                            "intl.accept_languages": "pt-BR, pt",
-                        },
-                    )
+                    contexto = self._abrir_firefox(playwright, mostrar, canal_ff)
                     if fora_da_tela or captcha_somente:
                         from . import janela
 
