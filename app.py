@@ -527,12 +527,128 @@ class Acompanhamento:
 
     def _aceitar_site(self, site: ResultadoEmissao) -> None:
         """A guia do site substitui o lote pendente; o WS é abandonado."""
+        recibo, guia_site = self.recibo, str(site.numero_controle or "")
         site.pdf_local = False
         site.numero_recibo = None
         self.resultado = site
         self.ativo = False
         self.encerrar()
         self.fila.put(("pdf", site.pdf_path))
+        if recibo and guia_site and self.ambiente == "1" and self.app is not None:
+            threading.Thread(
+                target=self._vigiar_lote_abandonado,
+                args=(recibo, guia_site),
+                daemon=True,
+            ).start()
+
+    # O lote do WS não é cancelado quando o site emite: ele continua no portal
+    # e pode concluir depois, gerando uma segunda guia para o mesmo CT-e.
+    VIGIA_POR = 4 * 3600
+
+    def _vigiar_lote_abandonado(self, recibo: str, guia_site: str) -> None:
+        limite = time.monotonic() + self.VIGIA_POR
+        while time.monotonic() < limite:
+            time.sleep(60)
+            try:
+                achado = self._conferir_lote_abandonado(recibo, guia_site)
+            except Exception:
+                # 429, portal lento ou certificado: tenta no próximo ciclo.
+                continue
+            if achado is None:
+                continue
+            estado, detalhe = achado
+            if estado == "duplicada":
+                self.fila.put(("duplicada", (recibo, detalhe, guia_site)))
+            elif detalhe:
+                self.fila.put(
+                    (
+                        "aviso",
+                        f"Lote do WS do {self.rotulo} encerrou sem guia "
+                        f"({detalhe}); a guia do site segue valendo.",
+                    )
+                )
+            return
+        self.fila.put(
+            (
+                "aviso",
+                f"Lote do WS do {self.rotulo} (recibo {recibo}) ainda estava em "
+                "processamento após 4 h; se ele concluir depois, confira antes "
+                "de pagar — pode gerar guia duplicada.",
+            )
+        )
+
+    def _sessao_de_consulta(self, config, caminho_pfx: str, senha: str):
+        certificado = carregar_certificado(caminho_pfx, senha)
+        return ClienteGNRE(
+            certificado,
+            ambiente=self.ambiente,
+            timeout=45,
+            verificar_ssl=config.verificar_ssl,
+        )
+
+    def _consultar_abandonado(self, config, recibo: str) -> tuple[str, list[dict]]:
+        with Acompanhamento._consulta_lock:
+            with self._sessao_de_consulta(
+                config, config.caminho_pfx, config.senha
+            ) as cliente:
+                consulta = cliente.consultar_lote(
+                    recibo, incluir_pdf=False, timeout=40
+                )
+        situacao = consulta.get("situacao") or {}
+        return str(situacao.get("codigo") or ""), list(consulta.get("guias") or [])
+
+    def _consultar_com_outro_certificado(
+        self, config, recibo: str
+    ) -> tuple[str, list[dict]]:
+        """603: o recibo pertence ao outro certificado guardado."""
+        try:
+            guardados = certificados_guardados(CONFIG_PATH)
+        except Exception:
+            return "603", []
+        atual = str(config.caminho_pfx or "").lower()
+        for item in guardados:
+            caminho = str(item.get("pfx_path") or "")
+            if not caminho or caminho.lower() == atual:
+                continue
+            try:
+                with Acompanhamento._consulta_lock:
+                    with self._sessao_de_consulta(
+                        config,
+                        caminho,
+                        senha_guardada(CONFIG_PATH, item["indice"]),
+                    ) as cliente:
+                        consulta = cliente.consultar_lote(
+                            recibo, incluir_pdf=False, timeout=40
+                        )
+            except Exception:
+                continue
+            situacao = consulta.get("situacao") or {}
+            codigo = str(situacao.get("codigo") or "")
+            if codigo != "603":
+                return codigo, list(consulta.get("guias") or [])
+        return "603", []
+
+    def _conferir_lote_abandonado(
+        self, recibo: str, guia_site: str
+    ) -> tuple[str, list[str]] | tuple[str, str] | None:
+        """Uma consulta do lote abandonado; None = seguir vigiando."""
+        config = self.app.config
+        if config is None:
+            return ("fim", "")
+        codigo, guias_no_ws = self._consultar_abandonado(config, recibo)
+        if codigo == "603":
+            codigo, guias_no_ws = self._consultar_com_outro_certificado(
+                config, recibo
+            )
+        if codigo in {"402", "403"}:
+            numeros = [str(guia.get("numero") or "") for guia in guias_no_ws]
+            novas = [numero for numero in numeros if numero and numero != guia_site]
+            if novas:
+                return ("duplicada", novas)
+            return ("fim", codigo)
+        if codigo and codigo not in {"100", "400", "401"}:
+            return ("fim", codigo)
+        return None
 
     def _robot_do_site(self) -> None:
         """Robô do site iniciado no clique: emite se o lote não resolver."""
@@ -1153,6 +1269,20 @@ class PainelGuias(Quadro):
                         self._entregar(acompanhamento)
                     elif tipo == "novo_recibo":
                         self._reapontar(acompanhamento, *dado)
+                    elif tipo == "duplicada":
+                        recibo, novas, guia_site = dado
+                        acompanhamento.status = (
+                            "Guia duplicada no WS — NÃO PAGUE: " + ", ".join(novas)
+                        )
+                        self.app._log(
+                            f"AVISO: o lote do WS (recibo {recibo}) concluiu depois "
+                            f"da guia do site ({guia_site}) e criou a guia duplicada "
+                            f"{', '.join(novas)} para o {acompanhamento.rotulo} — "
+                            "NÃO PAGUE; peça o cancelamento na SEFAZ."
+                        )
+                        self.app._notificar_duplicada(
+                            acompanhamento.rotulo, recibo, novas
+                        )
                     elif tipo == "erro":
                         acompanhamento.status = dado
                         acompanhamento.falhou = True
@@ -4187,6 +4317,67 @@ class AppGNRE:
         ).pack(side="left", pady=8)
         caixa.after(120, subir)
         caixa.after(9000, sair)
+
+    def _notificar_duplicada(
+        self, rotulo: str, recibo: str, numeros: list[str]
+    ) -> None:
+        """Abinha vermelha: o WS concluiu o lote depois da guia do site."""
+        antigo = getattr(self, "_aviso_duplicada", None)
+        if antigo is not None and antigo.winfo_exists():
+            antigo.destroy()
+        caixa = Quadro(self.root, bg=PERIGO)
+        dentro = Quadro(caixa, bg="#FFFFFF")
+        dentro.pack(fill="both", expand=True, padx=1, pady=1)
+        texto = Quadro(dentro, bg="#FFFFFF")
+        texto.pack(side="left", padx=(12, 10), pady=8)
+        Rotulo(
+            texto,
+            text=f"Guia duplicada no WS — {rotulo} — NÃO PAGUE",
+            bg="#FFFFFF",
+            fg=PERIGO,
+            font=(self.fonte, 9, "bold"),
+        ).pack(anchor="w")
+        Rotulo(
+            texto,
+            text=(
+                f"O WS concluiu o lote (recibo {recibo}) depois da guia do site "
+                f"e criou {', '.join(numeros)}. Peça o cancelamento na SEFAZ."
+            ),
+            bg="#FFFFFF",
+            fg=TEXTO_SUAVE,
+            font=(self.fonte, 8),
+        ).pack(anchor="w")
+        acoes = Quadro(dentro, bg="#FFFFFF")
+        acoes.pack(side="right", padx=8)
+        self._aviso_duplicada = caixa
+        caixa.place(relx=1.0, rely=1.0, anchor="se", x=-16, y=96)
+
+        def subir(passo: int = 0) -> None:
+            if not caixa.winfo_exists():
+                return
+            valores = (64, 44, 28, 16, 6, -4, -12)
+            caixa.place_configure(y=valores[passo])
+            if passo + 1 < len(valores):
+                caixa.after(30, lambda: subir(passo + 1))
+
+        def sair(passo: int = 0) -> None:
+            if not caixa.winfo_exists():
+                return
+            valores = (-12, 8, 32, 62, 96)
+            caixa.place_configure(y=valores[passo])
+            if passo + 1 < len(valores):
+                caixa.after(25, lambda: sair(passo + 1))
+            else:
+                caixa.destroy()
+
+        ttkb.Button(
+            acoes,
+            text="Fechar",
+            bootstyle="secondary-outline",
+            command=sair,
+        ).pack(pady=8)
+        caixa.after(120, subir)
+        caixa.after(20000, sair)
 
     # ------------------------------------------------------------------
     # atualização interna pelo GitHub
