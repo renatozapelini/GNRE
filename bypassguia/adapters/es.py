@@ -136,7 +136,13 @@ class AdapterES(BaseAdapter):
 
     def _gerar_e_capturar(self, page: Page, guia: Guia) -> bytes:
         downloads: list = []
-        page.on("download", downloads.append)
+
+        # Função nomeada, não downloads.append: o Playwright grava atributos
+        # no handler e métodos nativos (list.append) não os aceitam.
+        def guardar_download(download) -> None:
+            downloads.append(download)
+
+        page.on("download", guardar_download)
         try:
             self.clicar_texto(page, "Gerar DUA")
             limite = time.monotonic() + 45.0
@@ -172,7 +178,7 @@ class AdapterES(BaseAdapter):
                 page.wait_for_timeout(400)
         finally:
             try:
-                page.remove_listener("download", downloads.append)
+                page.remove_listener("download", guardar_download)
             except Exception:
                 pass
 
