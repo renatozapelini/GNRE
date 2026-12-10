@@ -3057,6 +3057,13 @@ class AppGNRE:
         self._pdf_retry_id = 0
         self._monitor_recibo = ""
         self._lote_info: tuple[int, int] | None = None
+        # CT-es com o robô do site emitindo agora: um novo "Emitir" enquanto o
+        # PDF não chega não pode gerar um lote paralelo (caso 4467, 10/12).
+        self._site_em_curso: dict[str, float] = {}
+        self._site_em_curso_lock = threading.Lock()
+        # Diagnóstico UF (comunicação/requisição no portal) com cache curto.
+        self._uf_diagnostico: dict[str, tuple[float, tuple[str, str] | None]] = {}
+        self._uf_diagnostico_lock = threading.Lock()
         self._lateral_aberta = False
         try:
             self._portal_visivel = bool(self._ler_estado_ui().get("portal_visivel"))
@@ -5635,6 +5642,24 @@ class AppGNRE:
             dados_hist = ler_cte_xml(caminho)
         except Exception:
             dados_hist = None
+        if dados_hist is not None and self._site_em_curso_ativo(
+            str(dados_hist.chave or "")
+        ):
+            registrar(
+                f"AVISO: o robô do site está emitindo o CT-e {dados_hist.numero} "
+                "agora; aguarde a entrega do PDF — nada foi reenviado."
+            )
+            em_curso = ResultadoEmissao(
+                sucesso=False, ambiente=ambiente, dados=dados_hist
+            )
+            em_curso.falha_origem = "portal"
+            em_curso.mensagens.append(
+                "O site do GNRE está emitindo este CT-e neste momento; nenhum lote "
+                "novo foi enviado. Aguarde o PDF (a guia já vai ser emitida lá); "
+                "se demorar, confira no portal antes de emitir de novo."
+            )
+            setattr(em_curso, "_site_tentado", True)
+            return em_curso
         if dados_hist is not None and dados_hist.chave:
             try:
                 item = self._item_do_indice(dados_hist.chave, tolerante=False)
@@ -5816,7 +5841,20 @@ class AppGNRE:
                         pagamento=pagamento,
                         ao_receber=lambda recibo: self.fila.put(("recibo", recibo)),
                     )
-                except Exception:
+                except Exception as erro:
+                    texto_erro = str(erro)
+                    if any(
+                        marca in texto_erro
+                        for marca in (
+                            "429",
+                            "limitou as requisições",
+                            "fora do ar",
+                            "Falha de comunicação",
+                        )
+                    ):
+                        # Portal sobrecarregado ou sem resposta: o lote pode ter
+                        # sido aceito; o site agora duplicaria (caso 4467).
+                        raise
                     if ambiente != "1" or not emitir or portal_guia is None:
                         raise
                     # WS fora do ar (certificado/rede): o site nacional resolve agora.
@@ -7090,6 +7128,20 @@ class AppGNRE:
             # ou recibo de outro certificado (603): o painel trata e aciona o
             # robô do site na hora. Emitir aqui poderia duplicar a guia.
             return resultado
+        if self._falha_transitoria(resultado):
+            # 429/portal fora do ar/queda de comunicação: repetir depois é
+            # seguro e barato; emitir pelo site agora pode duplicar a guia.
+            setattr(resultado, "_site_tentado", True)
+            uf = str(getattr(dados, "uf_favorecida", "") or "")
+            if not uf and resultado.dados is not None:
+                uf = str(getattr(resultado.dados, "uf_favorecida", "") or "")
+            self._registrar_diagnostico_uf(uf, self._log)
+            self._log(
+                "AVISO: o portal limitou ou não respondeu; nada foi emitido. "
+                "Aguarde alguns segundos e clique em Emitir de novo — o app "
+                "reaproveita o recibo, se o lote tiver sido aceito."
+            )
+            return resultado
         resumo = resultado.resumo_lote or {}
         site = self._emitir_pelo_site(
             caminho,
@@ -7150,6 +7202,7 @@ class AppGNRE:
                 )
                 return None
         uf = (dados.uf_favorecida if dados is not None else "") or ""
+        self._registrar_diagnostico_uf(uf, registrar)
         if liberar is not None:
             registrar(
                 ">>> Robô do site iniciado em paralelo com o lote"
@@ -7162,16 +7215,25 @@ class AppGNRE:
                 + (f" (UF {uf})" if uf else "")
                 + "; emitindo pelo site do GNRE agora."
             )
-        resultado = portal_guia.emitir(
-            caminho,
-            dados=dados,
-            log=registrar,
-            visivel=self._portal_visivel,
-            nacional=True,
-            vencimento=vencimento,
-            pagamento=pagamento,
-            liberar=liberar,
-        )
+        chave_site = str(getattr(dados, "chave", "") or "")
+        if chave_site:
+            with self._site_em_curso_lock:
+                self._site_em_curso[chave_site] = time.monotonic()
+        try:
+            resultado = portal_guia.emitir(
+                caminho,
+                dados=dados,
+                log=registrar,
+                visivel=self._portal_visivel,
+                nacional=True,
+                vencimento=vencimento,
+                pagamento=pagamento,
+                liberar=liberar,
+            )
+        finally:
+            if chave_site:
+                with self._site_em_curso_lock:
+                    self._site_em_curso.pop(chave_site, None)
         if resultado.sucesso and resultado.pdf_path:
             resultado.ambiente = "1"
             resultado.falha_origem = ""
@@ -7185,6 +7247,71 @@ class AppGNRE:
             detalhe = " | ".join(resultado.mensagens) or "sem detalhe"
             registrar(f"AVISO: o site do GNRE não concluiu ({detalhe}).")
         return resultado
+
+    def _site_em_curso_ativo(self, chave: str) -> bool:
+        if not chave:
+            return False
+        with self._site_em_curso_lock:
+            return chave in self._site_em_curso
+
+    def _falha_transitoria(self, resultado: ResultadoEmissao) -> bool:
+        """Falha que pode se resolver repetindo depois, sem emitir pelo site.
+
+        O 429 nem chega ao serviço (o lote não existe), e um derrubamento do
+        portal ou timeout deixa dúvida se o lote foi aceito — nos dois casos,
+        acionar o robô do site agora pode criar uma guia dupla (caso 4467).
+        """
+        texto = " ".join(resultado.mensagens or [])
+        if not texto:
+            return False
+        marcas = (
+            "429",
+            "limitou as requisições",
+            "site do GNRE está fora do ar",
+            "Falha de comunicação",
+            "HTTP 502",
+            "HTTP 503",
+            "HTTP 504",
+        )
+        return any(marca in texto for marca in marcas)
+
+    def _registrar_diagnostico_uf(self, uf: str, registrar) -> None:
+        """Status rápido da UF no portal, só para apontar onde está o problema."""
+        if not uf:
+            return
+        valor = self._uf_diagnostico_valor(uf)
+        if valor is None:
+            registrar(
+                f"Diagnóstico: a UF {uf} não informou disponibilidade no portal."
+            )
+            return
+        comunicacao, requisicao = valor
+        if comunicacao == "A" and requisicao == "A":
+            registrar(
+                f"Diagnóstico: UF {uf} comunicação A, requisição A — a UF está "
+                "ok; o problema está no processamento do lote (WS) ou na geração."
+            )
+        else:
+            registrar(
+                f"Diagnóstico: UF {uf} comunicação {comunicacao or '?'}, "
+                f"requisição {requisicao or '?'} — o problema está na UF; o "
+                "site pode não gerar a guia enquanto ela estiver indisponível."
+            )
+
+    def _uf_diagnostico_valor(self, uf: str) -> tuple[str, str] | None:
+        agora = time.monotonic()
+        with self._uf_diagnostico_lock:
+            guardado = self._uf_diagnostico.get(uf)
+            if guardado is not None and guardado[0] > agora:
+                return guardado[1]
+        valor = None
+        try:
+            valor = disponibilidade_uf(uf, config=self.config, ambiente="1")
+        except Exception:
+            valor = None
+        with self._uf_diagnostico_lock:
+            self._uf_diagnostico[uf] = (agora + 90.0, valor)
+        return valor
 
     def _item_do_indice(self, chave: str, tolerante: bool = True) -> dict | None:
         if self.config is None or self.config.indice_guias is None or not chave:

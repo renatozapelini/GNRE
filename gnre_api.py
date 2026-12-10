@@ -71,6 +71,22 @@ POLL_PRAZO = {"1": 1800, "2": 900}
 POLL_INTERVALO = {"1": 3.0, "2": 3.0}
 POLL_REGISTRO_S = 20.0
 
+# O servidor do GNRE tem um limitador de rajada (medido em 10/12: ~1 req/s,
+# a 4ª consulta seguida já volta 429). Este ritmo serializa as requisições de
+# todas as threads do app (emissão + painel + PDF em segundo plano).
+RITMO_MINIMO_S = 1.2
+_ritmo_trava = threading.Lock()
+_ritmo_ultimo = 0.0
+
+
+def _respeitar_ritmo() -> None:
+    global _ritmo_ultimo
+    with _ritmo_trava:
+        espera = RITMO_MINIMO_S - (time.monotonic() - _ritmo_ultimo)
+        if espera > 0:
+            time.sleep(espera)
+        _ritmo_ultimo = time.monotonic()
+
 
 class ErroGNRE(RuntimeError):
     pass
@@ -1176,6 +1192,7 @@ class ClienteGNRE:
         action = f"http://www.gnre.pe.gov.br/webservice/{servico}/{acao}"
 
         for tentativa in range(1, tentativas + 1):
+            _respeitar_ritmo()
             inicio = time.monotonic()
             try:
                 resposta = self._sessao.post(
@@ -1211,16 +1228,18 @@ class ClienteGNRE:
             )
             # 502/503 são rejeições do portal antes do processamento; 504 não é
             # conclusivo quando o envio cria obrigação fiscal, então não repetimos.
-            # 429 (limite de requisições) também só é repetido em leitura.
-            indisponivel = (
-                {502, 503} if not repetir_timeout else {502, 503, 504, 429}
-            )
-            if resposta.status_code in indisponivel and tentativa < tentativas:
+            # 429 é só o limitador de rajada do servidor: repetir é seguro (na
+            # recepção o lote nem chega ao serviço; se chegou, o portal deduplica
+            # por CT-e e devolve o mesmo recibo). Ver incidente 4467 de 10/12.
+            indisponivel = {502, 503} if not repetir_timeout else {502, 503, 504}
+            if (
+                resposta.status_code == 429 or resposta.status_code in indisponivel
+            ) and tentativa < tentativas:
                 espera = 3
                 if resposta.status_code == 429:
                     try:
                         espera = min(
-                            30, max(3, int(resposta.headers.get("Retry-After", "5")))
+                            15, max(4, int(resposta.headers.get("Retry-After", "5")))
                         )
                     except (TypeError, ValueError):
                         espera = 5
@@ -1240,6 +1259,11 @@ class ClienteGNRE:
                     "O site do GNRE está fora do ar "
                     f"(HTTP {resposta.status_code} em {servico}). "
                     "Tente de novo em alguns minutos."
+                )
+            if resposta.status_code == 429:
+                raise ErroGNRE(
+                    "O portal do GNRE limitou as requisições (HTTP 429). "
+                    "Nada foi emitido; aguarde alguns segundos e tente de novo."
                 )
             raise ErroGNRE(
                 f"{servico} retornou HTTP {resposta.status_code}: "
@@ -2369,6 +2393,14 @@ def emitir_guia(
             recibo_anterior = localizar_recibo_do_lote(
                 config.pasta_temporarios, dados.chave, ambiente, lote_xml
             ) or _recibo_do_indice(config, dados.chave, ambiente)
+            # Diagnóstico antes de qualquer geração: o status da UF separa
+            # problema da UF de problema do processamento (WS).
+            disponibilidade = None
+            if ambiente == "1":
+                disponibilidade = cliente.disponibilidade_uf(favorecida)
+                registrar(
+                    linha_disponibilidade(favorecida, disponibilidade)
+                )
             if recibo_anterior:
                 registrar(
                     f"Este CT-e já tem lote enviado (recibo {recibo_anterior}); "
@@ -2585,35 +2617,24 @@ def emitir_guia(
                     f"(CNPJ {contribuinte.cnpj}); seguindo com o envio."
                 )
 
-            if ambiente == "1":
-                disponibilidade = cliente.disponibilidade_uf(favorecida)
-                if disponibilidade is None:
-                    registrar(
-                        f"Disponibilidade da UF {favorecida} não informada pelo portal; "
-                        "seguindo com o envio."
+            if ambiente == "1" and disponibilidade is not None:
+                comunicacao, requisicao = disponibilidade
+                if comunicacao in {"I", "M"} or requisicao == "I":
+                    raise ErroGNRE(
+                        f"A UF {favorecida} está indisponível no portal GNRE "
+                        f"(comunicação {comunicacao or '?'}, requisição {requisicao or '?'}). "
+                        "O lote não foi enviado; tente novamente mais tarde."
                     )
-                else:
-                    comunicacao, requisicao = disponibilidade
-                    registrar(
-                        f"Disponibilidade da UF {favorecida}: "
-                        f"comunicação {comunicacao or '?'}, requisição {requisicao or '?'}."
+                if comunicacao and comunicacao != "A":
+                    resultado.avisos.append(
+                        f"A UF {favorecida} está com comunicação {comunicacao} no portal; "
+                        "o lote pode demorar a processar."
                     )
-                    if comunicacao in {"I", "M"} or requisicao == "I":
-                        raise ErroGNRE(
-                            f"A UF {favorecida} está indisponível no portal GNRE "
-                            f"(comunicação {comunicacao or '?'}, requisição {requisicao or '?'}). "
-                            "O lote não foi enviado; tente novamente mais tarde."
-                        )
-                    if comunicacao and comunicacao != "A":
-                        resultado.avisos.append(
-                            f"A UF {favorecida} está com comunicação {comunicacao} no portal; "
-                            "o lote pode demorar a processar."
-                        )
-                    if requisicao and requisicao != "A":
-                        resultado.avisos.append(
-                            f"A UF {favorecida} está com a requisição em {requisicao} no portal; "
-                            "o lote pode demorar a processar."
-                        )
+                if requisicao and requisicao != "A":
+                    resultado.avisos.append(
+                        f"A UF {favorecida} está com a requisição em {requisicao} no portal; "
+                        "o lote pode demorar a processar."
+                    )
 
             registrar(
                 f"Enviando lote para a {NOME_AMBIENTE[ambiente]} "
@@ -2736,12 +2757,22 @@ def emitir_guia(
                     salvar_bruto("resultado_erro")
                     ultima_falha = str(erro)
                     falhas_seguidas += 1
+                    limitado = "429" in str(erro)
                     if falhas_seguidas <= 3 or falhas_seguidas % 10 == 0:
-                        registrar(
-                            f"Portal não respondeu em {limite_poll}s; consultando de novo "
-                            f"(falha {falhas_seguidas})."
-                        )
-                    if limite_poll < 60:
+                        if limitado:
+                            registrar(
+                                "Portal limitou as consultas (429); "
+                                f"nova tentativa em instantes (falha {falhas_seguidas})."
+                            )
+                        else:
+                            registrar(
+                                f"Portal não respondeu em {limite_poll}s; consultando de novo "
+                                f"(falha {falhas_seguidas})."
+                            )
+                    if limitado:
+                        # Rajada: o limitador devolve 429 em consultas seguidas.
+                        time.sleep(6)
+                    elif limite_poll < 60:
                         limite_poll = min(limite_poll * 2, 60)
                         registrar(
                             f"O portal está respondendo devagar; próxima consulta "
@@ -2909,6 +2940,27 @@ def reenviar_lote(
         log=log,
     ) as cliente:
         return cliente.recepcionar_lote(lote_xml)
+
+
+def linha_disponibilidade(uf: str, valor: tuple[str, str] | None) -> str:
+    """Linha do log que separa problema da UF de problema do processamento."""
+    if valor is None:
+        return (
+            f"Disponibilidade da UF {uf} não informada pelo portal; "
+            "se a guia demorar, a falha só aparecerá no envio."
+        )
+    comunicacao, requisicao = valor
+    texto = (
+        f"Disponibilidade da UF {uf}: comunicação {comunicacao or '?'}, "
+        f"requisição {requisicao or '?'}"
+    )
+    if comunicacao == "A" and requisicao == "A":
+        return (
+            texto
+            + " — a UF está ok; se a guia demorar, a falha é do processamento "
+            "do lote (WS)."
+        )
+    return texto + " — atenção: o problema está na UF, não no app."
 
 
 def disponibilidade_uf(
