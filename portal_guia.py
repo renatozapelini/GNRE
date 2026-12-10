@@ -52,11 +52,14 @@ def emitir(
     nacional: bool = False,
     vencimento=None,
     pagamento=None,
+    liberar=None,
 ) -> ResultadoEmissao:
     """Emite a guia pelo portal e devolve o resultado no formato do app GNRE.
 
     ``nacional=True`` usa o site nacional do GNRE (qualquer UF) em vez do robô
-    estadual de SP/ES/PR.
+    estadual de SP/ES/PR. ``liberar`` é o portão do robô que começa junto com
+    o clique: ele preenche em paralelo e só valida (emite) quando o portão
+    devolve True; False descarta a emissão do site.
     """
     caminho = str(caminho)
     # As informações do CT-e saem sempre do XML, relido agora.
@@ -68,6 +71,8 @@ def emitir(
     # Portal pediu captcha: abre o navegador e espera o usuário resolver,
     # mesmo que a emissão tenha começado oculta.
     config["tentar_visivel_em_captcha"] = True
+    if liberar is not None:
+        config["liberar_emissao"] = liberar
 
     def _log_portal(mensagem: str, nivel: str = "info") -> None:
         if log is None:

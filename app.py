@@ -310,6 +310,8 @@ class Acompanhamento:
     _por_recibo: dict[str, "Acompanhamento"] = {}
     # O Chromium do robô usa um perfil único: só um robô do site por vez.
     _site_lock = threading.Lock()
+    # Consultas ao recibo não rodam em paralelo (cliente SOAP não é thread-safe).
+    _consulta_lock = threading.Lock()
 
     def __init__(self, app: "AppGNRE", resultado: ResultadoEmissao):
         self.app = app
@@ -330,6 +332,12 @@ class Acompanhamento:
         self.status = "Lote recebido. Consultando o portal..."
         self._aviso_404 = False
         self._codigo_portal = "404"
+        # Último código visto no portal; o robô em paralelo usa este estado.
+        self._codigo_lote = ""
+        self._site_liberado = False
+        self._site_encerrado = False
+        self._robot_cooldown = 0.0
+        self._robot_rodando = False
         # Se a emissão já tentou o site antes de cair no painel, não repete.
         self._fallback_feito = bool(getattr(resultado, "_site_tentado", False))
         self._cliente = None
@@ -343,6 +351,17 @@ class Acompanhamento:
         self._proxima_checagem_uf = 0.0
         Acompanhamento._por_recibo[self.recibo] = self
         threading.Thread(target=self._trabalhar, daemon=True).start()
+        # O robô do site começa JUNTO com o clique: preenche o formulário em
+        # paralelo e só valida quando o lote travar ou ficar 30 s sem resposta.
+        if (
+            self.ambiente == "1"
+            and portal_guia is not None
+            and self.app is not None
+            and self.resultado.dados is not None
+            and getattr(self.resultado.dados, "caminho", "")
+            and not self._fallback_feito
+        ):
+            threading.Thread(target=self._robot_do_site, daemon=True).start()
 
     def encerrar(self) -> None:
         self.ativo = False
@@ -418,6 +437,8 @@ class Acompanhamento:
         """Emite pelo site nacional do GNRE quando o lote do WS não sai."""
         if self._fallback_feito or self.ambiente != "1":
             return False
+        if time.monotonic() < self._robot_cooldown:
+            return False
         if not Acompanhamento._site_lock.acquire(blocking=False):
             # Outro recibo já está no robô; tenta de novo no próximo ciclo.
             return False
@@ -491,12 +512,7 @@ class Acompanhamento:
             )
             return False
         if site is not None and site.sucesso and site.pdf_path:
-            site.pdf_local = False
-            site.numero_recibo = None
-            self.resultado = site
-            self.ativo = False
-            self.encerrar()
-            self.fila.put(("pdf", site.pdf_path))
+            self._aceitar_site(site)
             return True
         detalhe = (
             " | ".join(site.mensagens) if site is not None else "robô indisponível"
@@ -508,6 +524,124 @@ class Acompanhamento:
             )
         )
         return False
+
+    def _aceitar_site(self, site: ResultadoEmissao) -> None:
+        """A guia do site substitui o lote pendente; o WS é abandonado."""
+        site.pdf_local = False
+        site.numero_recibo = None
+        self.resultado = site
+        self.ativo = False
+        self.encerrar()
+        self.fila.put(("pdf", site.pdf_path))
+
+    def _robot_do_site(self) -> None:
+        """Robô do site iniciado no clique: emite se o lote não resolver."""
+        if self.ambiente != "1" or self.app is None:
+            return
+        if not Acompanhamento._site_lock.acquire(blocking=False):
+            # Outro robô está no portal; o painel assume pelo caminho normal.
+            return
+        self._fallback_feito = True
+        self._robot_rodando = True
+        try:
+            dados = self.resultado.dados
+            caminho = getattr(dados, "caminho", "") if dados is not None else ""
+            if not caminho:
+                self._fallback_feito = False
+                return
+            self.fila.put(
+                (
+                    "aviso",
+                    "Robô do site do GNRE iniciado junto com o lote: preenchendo "
+                    "o formulário em paralelo. Ele só emite se o lote falhar ou "
+                    "ficar 30 s sem resposta.",
+                )
+            )
+            resumo = self.resultado.resumo_lote or {}
+            vencimento = resumo.get("data_vencimento") or (
+                getattr(dados, "data_vencimento", None) if dados is not None else None
+            )
+            site = self.app._emitir_pelo_site(
+                caminho,
+                dados,
+                vencimento=vencimento,
+                pagamento=resumo.get("data_pagamento"),
+                liberar=self._liberar_robot,
+            )
+            if site is not None and site.sucesso and site.pdf_path:
+                self._aceitar_site(site)
+            elif site is not None and not (
+                self._site_encerrado and not self._site_liberado
+            ):
+                detalhe = " | ".join(site.mensagens) or "sem detalhe"
+                self.fila.put(
+                    (
+                        "aviso",
+                        f"O site do GNRE não concluiu ({detalhe}); "
+                        "sigo monitorando o lote.",
+                    )
+                )
+        except Exception as erro:
+            self.fila.put(
+                ("aviso", f"O robô do site falhou ({erro}); sigo monitorando o lote.")
+            )
+        finally:
+            self._robot_rodando = False
+            if not self._site_liberado and self.ativo and not self.resultado.pdf_path:
+                # O robô terminou sem emitir e o lote segue pendente: permite
+                # um novo robô depois da pausa (não repete o captcha em série).
+                self._fallback_feito = False
+                self._robot_cooldown = time.monotonic() + 180
+            Acompanhamento._site_lock.release()
+
+    def _liberar_robot(self):
+        """Portão do robô paralelo: None espera, True emite, False descarta."""
+        if self._site_liberado:
+            return True
+        if self._site_encerrado or not self.ativo or self.resultado.pdf_path:
+            self._site_encerrado = True
+            return False
+        travado = self._codigo_lote in {"402", "403", "404"}
+        pendente_vencido = (
+            self._codigo_lote in {"100", "400", "401"}
+            and time.monotonic() - self.inicio >= 30
+        )
+        if not (travado or pendente_vencido):
+            return None
+        # Última conferência antes de emitir: o lote pode ter soltado a guia.
+        ultima = None
+        with Acompanhamento._consulta_lock:
+            try:
+                ultima = baixar_pdf_recibo(
+                    self.recibo,
+                    config=self.app.config,
+                    ambiente=self.ambiente,
+                    gerar_local=False,
+                    conferir=False,
+                    cliente=self._cliente_alt,
+                )
+            except Exception:
+                ultima = None
+        if ultima is not None and ultima.pdf_path:
+            self.fila.put(
+                (
+                    "aviso",
+                    "O lote concluiu enquanto o robô do site era preparado; usando "
+                    "a guia do portal, sem emitir de novo pelo site.",
+                )
+            )
+            self._site_encerrado = True
+            return False
+        self._site_liberado = True
+        motivo = "falhou" if travado else "está 30 s sem resposta"
+        self.fila.put(
+            (
+                "aviso",
+                f"Lote {motivo} ({self._codigo_lote or 'sem retorno'}); "
+                "concluindo a emissão pelo site do GNRE.",
+            )
+        )
+        return True
 
     def _pdf_do_historico(self) -> Path | None:
         """PDF já registrado no histórico para este CT-e, se existir."""
@@ -679,14 +813,15 @@ class Acompanhamento:
                 intervalo = 120
                 continue
             try:
-                recuperacao = baixar_pdf_recibo(
-                    self.recibo,
-                    config=config,
-                    ambiente=self.ambiente,
-                    municipio_nome=municipio,
-                    gerar_local=True,
-                    cliente=self._cliente_alt or self._cliente_para(config),
-                )
+                with Acompanhamento._consulta_lock:
+                    recuperacao = baixar_pdf_recibo(
+                        self.recibo,
+                        config=config,
+                        ambiente=self.ambiente,
+                        municipio_nome=municipio,
+                        gerar_local=True,
+                        cliente=self._cliente_alt or self._cliente_para(config),
+                    )
             except Exception as erro:
                 self.fila.put(
                     ("aviso", f"O portal não respondeu ({erro}); tentando de novo.")
@@ -700,6 +835,7 @@ class Acompanhamento:
                     recuperacao = alternativa
                     situacao = recuperacao.situacao or {}
                     codigo = str(situacao.get("codigo") or "")
+            self._codigo_lote = codigo
             descricao = situacao.get("descricao") or ""
             self.fila.put(("situacao", (codigo, descricao)))
             if recuperacao.pdf_path:
@@ -727,6 +863,10 @@ class Acompanhamento:
             if codigo == "402" and not guias_pagaveis(recuperacao.guias):
                 if self._fallback_site(codigo):
                     return
+                if self._robot_rodando:
+                    # Robô do site já está emitindo por este recibo.
+                    intervalo = 5
+                    continue
                 self.ativo = False
                 self.fila.put(
                     (
@@ -6777,6 +6917,7 @@ class AppGNRE:
         dados: DadosCTe | None = None,
         vencimento=None,
         pagamento=None,
+        liberar=None,
     ) -> ResultadoEmissao | None:
         """Fallback do WS travado: site nacional do GNRE, válido para toda UF."""
         if portal_guia is None:
@@ -6818,11 +6959,18 @@ class AppGNRE:
                 )
                 return None
         uf = (dados.uf_favorecida if dados is not None else "") or ""
-        registrar(
-            ">>> O lote do WS não devolveu o PDF"
-            + (f" (UF {uf})" if uf else "")
-            + "; emitindo pelo site do GNRE agora."
-        )
+        if liberar is not None:
+            registrar(
+                ">>> Robô do site iniciado em paralelo com o lote"
+                + (f" (UF {uf})" if uf else "")
+                + "; ele só emite se o lote travar ou falhar."
+            )
+        else:
+            registrar(
+                ">>> O lote do WS não devolveu o PDF"
+                + (f" (UF {uf})" if uf else "")
+                + "; emitindo pelo site do GNRE agora."
+            )
         resultado = portal_guia.emitir(
             caminho,
             dados=dados,
@@ -6831,6 +6979,7 @@ class AppGNRE:
             nacional=True,
             vencimento=vencimento,
             pagamento=pagamento,
+            liberar=liberar,
         )
         if resultado.sucesso and resultado.pdf_path:
             resultado.ambiente = "1"

@@ -26,7 +26,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from ..models import Guia, somente_digitos
 from ..pdfcheck import _extrair_texto
-from .base import BaseAdapter, CaptchaRequerido, FalhaPortal, Resultado
+from .base import BaseAdapter, CaptchaRequerido, FalhaPortal, LoteConcluido, Resultado
 
 URL_PADRAO = "https://www.gnre.pe.gov.br:444/gnre/v/guia/index"
 
@@ -106,6 +106,8 @@ class AdapterPortalGNRE(BaseAdapter):
             )
             campo.click(force=True)
         texto = str(texto)
+        if self.calmo:
+            atraso = max(atraso, 30)
         if seletor in self._CAMPOS_SEM_MASCARA:
             # Texto livre: preenchimento direto, sem simular tecla por tecla.
             campo.fill(texto)
@@ -114,6 +116,8 @@ class AdapterPortalGNRE(BaseAdapter):
             campo.fill("")
             campo.press_sequentially(texto, delay=atraso)
         campo.press("Tab")
+        if self.calmo:
+            page.wait_for_timeout(400)
 
     def _digitar_conferindo_digitos(
         self, page, seletor: str, texto: str, rotulo: str
@@ -468,7 +472,35 @@ class AdapterPortalGNRE(BaseAdapter):
         page.wait_for_timeout(500)
         self.diagnostico(page, "validacao_campos")
 
+    def _aguardar_portao(self, page) -> bool:
+        """Espera o lote do WS antes de validar no site.
+
+        O robô começa junto com o clique e preenche o formulário em paralelo;
+        a validação (que emite a guia) só acontece quando o lote trava
+        (402/403/404) ou fica 30 s sem resposta. Se o lote concluir antes, o
+        robô fecha o navegador sem emitir — nunca há guia em duplicidade.
+        """
+        liberar = self.config.get("liberar_emissao")
+        if not callable(liberar):
+            return True
+        limite = time.monotonic() + 300
+        while time.monotonic() < limite:
+            if self.pagina_fechada(page):
+                raise FalhaPortal(
+                    f"{self.uf}: o navegador foi fechado enquanto o robô "
+                    "aguardava o lote."
+                )
+            decisao = liberar()
+            if decisao is True:
+                return True
+            if decisao is False:
+                return False
+            page.wait_for_timeout(500)
+        return False
+
     def _validar(self, page) -> None:
+        # Depois daqui o portal emite a guia: uma nova tentativa duplicaria.
+        self.submeteu = True
         self.clicar(page, "#validar")
         estado = self._aguardar(page, 40)
         if estado == "tempo":
@@ -601,6 +633,12 @@ class AdapterPortalGNRE(BaseAdapter):
             f"{segundos_preenchimento:.1f}s.",
             "passo",
         )
+        if not self._aguardar_portao(page):
+            raise LoteConcluido(
+                f"{self.uf}: o lote do WS concluiu (ou parou de ser necessário) "
+                "enquanto o robô do site era preparado; o navegador foi fechado "
+                "sem emitir, sem guia dupla."
+            )
         try:
             self._validar(page)
         except FalhaPortal as erro:

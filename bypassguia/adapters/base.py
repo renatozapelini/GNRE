@@ -27,6 +27,13 @@ class DivergenciaGuia(FalhaPortal):
     """A guia gerada não confere com o XML."""
 
 
+class LoteConcluido(FalhaPortal):
+    """O lote do WS resolveu enquanto o robô do site era preparado.
+
+    Nada foi emitido pelo site; o navegador é fechado e a guia do lote prevalece.
+    """
+
+
 @dataclass
 class Resultado:
     pdf: bytes
@@ -156,6 +163,14 @@ class BaseAdapter:
         self.config = config
         self.log = log or (lambda mensagem, nivel="info": None)
         self.modo_visivel: bool = bool(config.get("modo_visivel", False))
+        # Marcado pelo adapter imediatamente antes do envio final (emitir/
+        # validar/processar): depois disso uma nova tentativa duplicaria a guia.
+        self.submeteu: bool = False
+
+    @property
+    def calmo(self) -> bool:
+        """Segunda tentativa, mais lenta: digitação e cliques com pausas."""
+        return bool(self.config.get("modo_calmo"))
 
     # ------------------------------------------------------------------ helpers
     def _cfg(self, chave: str, padrao=None):
@@ -186,11 +201,17 @@ class BaseAdapter:
         if blur:
             loc.press("Tab")
             page.wait_for_timeout(250)
+        if self.calmo:
+            page.wait_for_timeout(700)
 
     def clicar(self, page: Page, seletor: str):
         loc = page.locator(seletor).first
         loc.scroll_into_view_if_needed()
+        if self.calmo:
+            page.wait_for_timeout(400)
         loc.click(timeout=20000)
+        if self.calmo:
+            page.wait_for_timeout(700)
 
     def clicar_texto(self, page: Page, texto: str, tag: str = "button"):
         alvo = normalizar(texto)
@@ -200,7 +221,11 @@ class BaseAdapter:
             try:
                 if alvo in normalizar(item.inner_text()):
                     item.scroll_into_view_if_needed()
+                    if self.calmo:
+                        page.wait_for_timeout(400)
                     item.click(timeout=15000)
+                    if self.calmo:
+                        page.wait_for_timeout(700)
                     return
             except Exception:
                 continue
@@ -283,7 +308,7 @@ class BaseAdapter:
             page.wait_for_load_state("networkidle", timeout=15000)
         except Exception:
             pass
-        page.wait_for_timeout(ms)
+        page.wait_for_timeout(ms * (2 if self.calmo else 1))
 
     def pagina_fechada(self, page: Page) -> bool:
         try:

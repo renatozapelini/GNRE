@@ -42,7 +42,7 @@ class AdapterES(BaseAdapter):
             cfg["servico_autonomo"] if guia.emitente.cpf else cfg["servico_outros_estados"]
         )
         page.select_option("#idServico", str(codigo_servico))
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(900 if self.calmo else 300)
 
         self.preencher(page, "#datReferencia", guia.referencia_aaaa_mm)
         self.preencher(page, "#datVencimento", guia.vencimento.isoformat())
@@ -144,6 +144,8 @@ class AdapterES(BaseAdapter):
 
         page.on("download", guardar_download)
         try:
+            # Depois deste clique o DUA é gerado: não repetir a tentativa.
+            self.submeteu = True
             self.clicar_texto(page, "Gerar DUA")
             limite = time.monotonic() + 45.0
             while time.monotonic() < limite:

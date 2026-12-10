@@ -406,7 +406,7 @@ class AdapterPR(BaseAdapter):
         campo = self._campo(page, rotulo).locator("input, textarea").first
         campo.fill(str(valor))
         campo.press("Tab")
-        page.wait_for_timeout(200)
+        page.wait_for_timeout(600 if self.calmo else 200)
 
     def _telefone(self, participante) -> str:
         bruto = participante.telefone or ""
@@ -465,6 +465,8 @@ class AdapterPR(BaseAdapter):
 
         page.on("response", ao_responder)
         try:
+            # Depois deste clique o portal emite a guia: não repetir a tentativa.
+            self.submeteu = True
             self.clicar_texto(page, "Emitir Guia")
             limite = time.monotonic() + 120.0
             tentativas_captcha = 0

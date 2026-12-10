@@ -142,6 +142,8 @@ class AdapterSP(BaseAdapter):
                 pass
 
         self.log("SP: processando o lote no portal", "passo")
+        # O processamento do lote emite os DAREs: não repetir depois daqui.
+        self.submeteu = True
         self.clicar(page, "#btnProcessarLote")
         try:
             page.wait_for_function(

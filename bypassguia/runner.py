@@ -15,6 +15,7 @@ from .adapters import (
     CaptchaRequerido,
     DivergenciaGuia,
     FalhaPortal,
+    LoteConcluido,
     adapter_para,
     adapter_portal_gnre,
 )
@@ -92,11 +93,19 @@ class Runner:
             if modo_visivel is None
             else modo_visivel
         )
+        def tentar(mostrar: bool, somente: bool = False):
+            return self._executar(
+                adapter,
+                guia,
+                mostrar,
+                entrega,
+                captcha_somente=somente,
+                nacional=nacional,
+            )
+
         resultado = None
         try:
-            resultado = self._executar(
-                adapter, guia, visivel, entrega, nacional=nacional
-            )
+            resultado = self._tentar_com_calma(adapter, lambda: tentar(visivel))
         except CaptchaRequerido as erro:
             if visivel or not self.config.get("tentar_visivel_em_captcha", True):
                 entrega.estado = "captcha"
@@ -110,14 +119,7 @@ class Runner:
                 "aviso",
             )
             try:
-                resultado = self._executar(
-                    adapter,
-                    guia,
-                    True,
-                    entrega,
-                    captcha_somente=somente,
-                    nacional=nacional,
-                )
+                resultado = tentar(True, somente)
             except CaptchaRequerido as novo:
                 entrega.estado = "captcha"
                 entrega.mensagem = str(novo)
@@ -129,12 +131,52 @@ class Runner:
             entrega.estado = "divergente"
             entrega.mensagem = str(erro)
             return entrega
+        except LoteConcluido as erro:
+            # Nada foi emitido no site; o lote do WS prevaleceu.
+            entrega.mensagem = str(erro)
+            self.log(str(erro), "aviso")
+            return entrega
         except (FalhaPortal, Exception) as erro:
             entrega.mensagem = str(erro)
             self.log(f"Falha: {erro}", "erro")
             return entrega
 
         return self._entregar(entrega, resultado)
+
+    def _pode_repetir(self, adapter, erro: Exception) -> bool:
+        """Só repete a tentativa que falhou antes do envio final da guia.
+
+        Depois de ``submeteu`` o portal já pode ter emitido; repetir abriria
+        uma guia em duplicidade. Divergência, captcha pendente e lote
+        concluído também não se repetem, e navegador fechado/site fora do ar
+        não voltam só por esperar.
+        """
+        if getattr(adapter, "submeteu", False):
+            return False
+        if not isinstance(erro, FalhaPortal) or isinstance(
+            erro, (DivergenciaGuia, CaptchaRequerido, LoteConcluido)
+        ):
+            return False
+        texto = str(erro).lower()
+        return not (
+            "navegador foi fechado" in texto or "está fora do ar" in texto
+        )
+
+    def _tentar_com_calma(self, adapter, tentar):
+        """Falha do robô: fecha o navegador e tenta mais uma vez, com calma."""
+        try:
+            return tentar()
+        except FalhaPortal as erro:
+            if not self._pode_repetir(adapter, erro):
+                raise
+            self.log(
+                f"O robô do portal falhou ({erro}). Fechando o navegador e "
+                "tentando de novo com mais calma...",
+                "aviso",
+            )
+            time.sleep(4)
+            adapter.config["modo_calmo"] = True
+            return tentar()
 
     # ------------------------------------------------------------------ internos
     def _navegador(self, nacional: bool = True) -> str:
