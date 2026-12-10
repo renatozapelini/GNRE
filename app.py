@@ -6604,6 +6604,19 @@ class AppGNRE:
                 "lote ao portal GNRE."
             )
             messagebox.showwarning("GNRE — lote com erro no portal", "\n".join(detalhe))
+        elif resultado.numero_recibo and not (resultado.situacao or {}).get("codigo"):
+            # Portal sem resposta (host HTML/fora): nenhum lote foi reenviado,
+            # mas o recibo existe — o painel tenta de novo sozinho.
+            recibo = resultado.numero_recibo
+            self.var_status.set(
+                f"Portal sem resposta — recibo {recibo} em acompanhamento."
+            )
+            self._log(
+                f">>> O portal não respondeu sobre o recibo {recibo}; nada foi "
+                "reenviado. O painel Guias em acompanhamento tenta de novo "
+                "sozinho e entrega o PDF quando o portal voltar."
+            )
+            self._acompanhar_recibo(resultado)
         elif resultado.ambiente == "portal":
             self.var_status.set("O portal estadual não concluiu a emissão.")
             detalhe = list(resultado.mensagens) or ["Falha não detalhada no portal."]
@@ -7143,6 +7156,17 @@ class AppGNRE:
             )
             return resultado
         resumo = resultado.resumo_lote or {}
+        if getattr(resultado, "numero_recibo", "") and not codigo:
+            # O recibo existe, mas o portal não disse a situação (host fora,
+            # página HTML de erro): o lote pode estar vivo; emitir pelo site
+            # agora duplicaria a guia.
+            setattr(resultado, "_site_tentado", True)
+            self._log(
+                f"AVISO: o recibo {resultado.numero_recibo} não respondeu; nada "
+                "foi emitido. Aguarde alguns instantes e clique em Emitir de "
+                "novo — o app consulta o mesmo recibo antes de reenviar."
+            )
+            return resultado
         site = self._emitir_pelo_site(
             caminho,
             dados,

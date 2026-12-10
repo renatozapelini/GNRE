@@ -1103,6 +1103,12 @@ def _schema_lote(caminho: str, _mtime: float):
 # ---------------------------------------------------------------------------
 
 
+def _pagina_de_erro_html(corpo: str) -> bool:
+    """Página HTML de erro do WebSphere no lugar da resposta do serviço."""
+    inicio = corpo.lstrip().lower()[:300]
+    return "srve0255e" in inicio or inicio.startswith(("<html", "<!doctype", "<h1>"))
+
+
 def _verificar_fault(xml_bytes: bytes) -> None:
     try:
         root = ET.fromstring(xml_bytes)
@@ -1254,7 +1260,13 @@ class ClienteGNRE:
             break
 
         if resposta.status_code != 200:
-            if resposta.status_code in {502, 503, 504}:
+            if resposta.status_code in {502, 503, 504} or _pagina_de_erro_html(
+                resposta.text or ""
+            ):
+                # O WebSphere, quando o serviço está fora, devolve uma página
+                # HTML (SRVE0255E) até com status 404 — não é o 404 de lote
+                # morto (esse vem como Fault XML com HTTP 200). Tratar como
+                # lote morto acionaria o robô do site e duplicaria a guia.
                 raise ErroGNRE(
                     "O site do GNRE está fora do ar "
                     f"(HTTP {resposta.status_code} em {servico}). "
