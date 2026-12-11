@@ -3063,6 +3063,9 @@ class AppGNRE:
         # Diagnóstico UF (comunicação/requisição no portal) com cache curto.
         self._uf_diagnostico: dict[str, tuple[float, tuple[str, str] | None]] = {}
         self._uf_diagnostico_lock = threading.Lock()
+        # Certificado que respondeu primeiro na corrida (ambiente, UF).
+        self._cert_rapido: dict[tuple[str, str], tuple[float, int]] = {}
+        self._cert_rapido_lock = threading.Lock()
         self._lateral_aberta = False
         try:
             self._portal_visivel = bool(self._ler_estado_ui().get("portal_visivel"))
@@ -5612,35 +5615,6 @@ class AppGNRE:
             or "guia emitida por outro certificado" in texto
         )
 
-    def _certificado_do_emitente(self, dados: DadosCTe | None, padrao):
-        """Produção: prefere o certificado cujo CNPJ é o emitente do CT-e.
-
-        A GNRE sai no nome do emitente do CT-e; começar pelo certificado
-        errado só gasta um envio que o portal recusa. Se o CNPJ do emitente
-        não estiver entre os certificados guardados, mantém o padrão.
-        """
-        emitente = dados.emitente if dados is not None else None
-        cnpj_emitente = somente_digitos((emitente.cnpj if emitente else "") or "")
-        if not cnpj_emitente:
-            return padrao, ""
-        if padrao is not None and somente_digitos(padrao.cnpj or "") == cnpj_emitente:
-            return padrao, ""
-        try:
-            guardados = certificados_guardados(CONFIG_PATH)
-        except Exception:
-            return padrao, ""
-        for item in guardados:
-            if somente_digitos(str(item.get("cnpj") or "")) != cnpj_emitente:
-                continue
-            try:
-                escolhido = carregar_certificado(
-                    item["pfx_path"], senha_guardada(CONFIG_PATH, item["indice"])
-                )
-            except Exception:
-                continue
-            return escolhido, str(item.get("nome") or item.get("pfx_path") or "")
-        return padrao, ""
-
     def _emitir_guia_rotativo(
         self,
         caminho: str,
@@ -5770,21 +5744,21 @@ class AppGNRE:
                         f"Pré-voo: UF {uf_pre_voo} ok no portal (comunicação "
                         f"{comunicacao or '?'}, requisição {requisicao or '?'})."
                     )
-            if certificado is None:
-                try:
-                    certificado = carregar_certificado(
-                        self.config.caminho_pfx, self.config.senha
-                    )
-                except Exception:
-                    certificado = None
-            certificado, trocado = self._certificado_do_emitente(
-                dados_hist, certificado
+
+        # Escolha do certificado pela resposta, não por quem emitiu o CT-e:
+        # os dois certificados saem juntos na consulta da UF e emite o que
+        # responder primeiro (a rotação continua como rede de segurança).
+        if emitir and certificado is None and cliente is None:
+            uf_corrida = uf or (
+                dados_hist.uf_favorecida if dados_hist is not None else None
             )
-            if trocado:
-                registrar(
-                    f"Usando o certificado {trocado}: é o CNPJ emitente do CT-e "
-                    f"({dados_hist.emitente.cnpj if dados_hist.emitente else ''})."
+            uf_corrida = (uf_corrida or "").strip().upper()
+            if uf_corrida:
+                escolhido = self._certificado_mais_rapido(
+                    uf_corrida, ambiente, registrar
                 )
+                if escolhido is not None:
+                    certificado = escolhido
 
         def tentar(cert=None, cli=None) -> ResultadoEmissao:
             return emitir_guia(
@@ -5822,19 +5796,13 @@ class AppGNRE:
             if erro_rotacao is not None:
                 raise erro_rotacao
             return resultado
-        tentados = {
-            item["indice"] for item in guardados if item["ativo"]
-        }
-        if certificado is not None:
-            # O certificado escolhido no pré-voo pode não ser o marcado como
-            # ativo; ele já foi usado e não deve ser repetido na rotação.
-            cnpj_tentado = somente_digitos(certificado.cnpj or "")
-            tentados |= {
-                item["indice"]
-                for item in guardados
-                if cnpj_tentado
-                and somente_digitos(str(item.get("cnpj") or "")) == cnpj_tentado
-            }
+        # A rotação não repete o certificado da primeira tentativa (que pode
+        # ter vencido a corrida sem ser o ativo do app).
+        indice_tentado = getattr(certificado, "_gnre_indice", None)
+        if indice_tentado is not None:
+            tentados = {indice_tentado}
+        else:
+            tentados = {item["indice"] for item in guardados if item["ativo"]}
         for item in guardados:
             if item["indice"] in tentados:
                 continue
@@ -6063,29 +6031,25 @@ class AppGNRE:
                         self.fila.put(("log", f"ERRO: {item['mensagem']}"))
                     resumo.append(item)
                 return
-            try:
-                certificado = carregar_certificado(
-                    self.config.caminho_pfx, self.config.senha
-                )
-            except Exception as erro:
-                mensagem = f"{type(erro).__name__}: {erro}"
-                self.fila.put(("log", f"ERRO: {mensagem}"))
-                for indice, caminho in enumerate(caminhos, 1):
-                    item = self._item_do_lote(indice, caminho, lidos)
-                    item["mensagem"] = mensagem
-                    resumo.append(item)
-                return
+            registrar_lote = lambda mensagem: self.fila.put(("log", mensagem))
+            certificado = self._certificado_mais_rapido(
+                uf, ambiente, registrar_lote
+            )
+            if certificado is None:
+                try:
+                    certificado = carregar_certificado(
+                        self.config.caminho_pfx, self.config.senha
+                    )
+                except Exception as erro:
+                    mensagem = f"{type(erro).__name__}: {erro}"
+                    self.fila.put(("log", f"ERRO: {mensagem}"))
+                    for indice, caminho in enumerate(caminhos, 1):
+                        item = self._item_do_lote(indice, caminho, lidos)
+                        item["mensagem"] = mensagem
+                        resumo.append(item)
+                    return
             for aviso in certificado.avisos:
                 self.fila.put(("log", f"AVISO: {aviso}"))
-            primeiro = next(iter(lidos.values()), None)
-            certificado, trocado = self._certificado_do_emitente(primeiro, certificado)
-            if trocado:
-                self.fila.put(
-                    (
-                        "log",
-                        f"Usando o certificado {trocado}: é o CNPJ emitente do CT-e.",
-                    )
-                )
             # Um único cliente para o lote inteiro: o certificado é carregado
             # uma vez e o TLS fica aquecido entre um CT-e e outro.
             with ClienteGNRE(
@@ -7432,6 +7396,110 @@ class AppGNRE:
         with self._uf_diagnostico_lock:
             self._uf_diagnostico[uf] = (agora + 90.0, valor)
         return valor
+
+    def _certificado_mais_rapido(self, uf: str, ambiente: str, registrar):
+        """Dispara a consulta de configuração da UF nos dois certificados e usa
+        o que responder primeiro (o 429 é por CNPJ, então sair juntos é seguro).
+        Nada do CT-e é enviado aqui; é só a chamada autenticada de validação.
+        """
+        uf = (uf or "").strip().upper()
+        if not uf or self.config is None:
+            return None
+        guardados = [
+            item
+            for item in certificados_guardados(CONFIG_PATH)
+            if item.get("pfx_path")
+        ]
+        if len(guardados) < 2:
+            return None
+        chave = (ambiente, uf)
+        with self._cert_rapido_lock:
+            guardado = self._cert_rapido.get(chave)
+            indice = guardado[1] if guardado is not None and guardado[0] > time.monotonic() else None
+        if indice is not None:
+            item = next((i for i in guardados if i["indice"] == indice), None)
+            if item is not None:
+                try:
+                    cert = carregar_certificado(
+                        item["pfx_path"], senha_guardada(CONFIG_PATH, indice)
+                    )
+                except Exception:
+                    pass
+                else:
+                    setattr(cert, "_gnre_indice", indice)
+                    return cert
+
+        respostas: queue.Queue = queue.Queue()
+        timeout_prova = min(int(self.config.timeout or 30), 20)
+        verificar = self.config.verificar_ssl
+
+        def prova(item) -> None:
+            inicio = time.monotonic()
+            try:
+                cert = carregar_certificado(
+                    item["pfx_path"], senha_guardada(CONFIG_PATH, item["indice"])
+                )
+                with ClienteGNRE(
+                    cert,
+                    ambiente=ambiente,
+                    timeout=timeout_prova,
+                    verificar_ssl=verificar,
+                ) as cli:
+                    cli.consultar_config_uf(uf, tentativas=1, ritmo=False)
+                respostas.put((item, cert, time.monotonic() - inicio, None))
+            except Exception as erro:
+                respostas.put((item, None, time.monotonic() - inicio, erro))
+
+        for item in guardados:
+            threading.Thread(target=prova, args=(item,), daemon=True).start()
+
+        limite = time.monotonic() + timeout_prova + 5
+        vencedor = None
+        bonus = None
+        restantes = len(guardados)
+        while restantes:
+            if vencedor is not None:
+                # O perdedor só rende uma linha de log; não segura a emissão.
+                if bonus is None:
+                    bonus = time.monotonic() + 0.5
+                elif time.monotonic() >= bonus:
+                    break
+            elif time.monotonic() >= limite:
+                break
+            try:
+                item, cert, duracao, erro = respostas.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            restantes -= 1
+            if erro is None and vencedor is None:
+                vencedor = (item, cert)
+                registrar(
+                    f"Corrida de certificados: {item['nome']} respondeu primeiro "
+                    f"em {duracao:.2f}s (CNPJ "
+                    f"{getattr(cert, 'cnpj', '') or item['cnpj'] or '?'}); "
+                    "emitindo com ele."
+                )
+            elif erro is None:
+                registrar(
+                    f"Corrida de certificados: {item['nome']} também respondeu "
+                    f"({duracao:.2f}s); fica para a rotação."
+                )
+            else:
+                registrar(
+                    f"Corrida de certificados: {item['nome']} não respondeu "
+                    f"({erro}); fica para a rotação."
+                )
+        if vencedor is None:
+            registrar(
+                "Corrida de certificados: nenhum respondeu à consulta da UF; "
+                "seguindo com o certificado ativo."
+            )
+            return None
+        item, cert = vencedor
+        setattr(cert, "_gnre_indice", item["indice"])
+        with self._cert_rapido_lock:
+            self._cert_rapido[chave] = (time.monotonic() + 180.0, item["indice"])
+        return cert
 
     def _item_do_indice(self, chave: str, tolerante: bool = True) -> dict | None:
         if self.config is None or self.config.indice_guias is None or not chave:

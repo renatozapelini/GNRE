@@ -1178,7 +1178,9 @@ class ClienteGNRE:
         tentativas: int = 1,
         repetir_timeout: bool = True,
         timeout: int | None = None,
+        ritmo: bool = True,
     ) -> bytes:
+        global _ritmo_ultimo
         if self._pem is None or self._sessao is None:
             raise ErroGNRE("Cliente GNRE usado fora do contexto 'with'.")
 
@@ -1198,7 +1200,15 @@ class ClienteGNRE:
         action = f"http://www.gnre.pe.gov.br/webservice/{servico}/{acao}"
 
         for tentativa in range(1, tentativas + 1):
-            _respeitar_ritmo()
+            if ritmo:
+                _respeitar_ritmo()
+            else:
+                # Corrida entre certificados: o 429 é por CNPJ, então duas
+                # chamadas simultâneas com certificados diferentes são seguras
+                # (medido em 10/12). O carimbo é atualizado para o próximo
+                # envio real continuar respeitando o ritmo de 1,2 s.
+                with _ritmo_trava:
+                    _ritmo_ultimo = time.monotonic()
             inicio = time.monotonic()
             try:
                 resposta = self._sessao.post(
@@ -1291,6 +1301,7 @@ class ClienteGNRE:
         receita: str = "100030",
         timeout: int | None = None,
         tentativas: int = 2,
+        ritmo: bool = True,
     ) -> dict:
         payload = (
             f'<TConsultaConfigUf xmlns="{NS}">'
@@ -1300,7 +1311,12 @@ class ClienteGNRE:
             "</TConsultaConfigUf>"
         )
         xml = self._post(
-            "GnreConfigUF", "consultar", payload, tentativas=tentativas, timeout=timeout
+            "GnreConfigUF",
+            "consultar",
+            payload,
+            tentativas=tentativas,
+            timeout=timeout,
+            ritmo=ritmo,
         )
         return normalizar_config_uf(xml, uf.upper(), receita)
 
