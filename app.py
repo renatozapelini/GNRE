@@ -334,6 +334,9 @@ class Acompanhamento:
         self._codigo_portal = "404"
         # Último código visto no portal; o robô em paralelo usa este estado.
         self._codigo_lote = ""
+        # Momento da última resposta real do WS: o robô só assume quando o
+        # WS para de responder (não apenas porque o lote está processando).
+        self._ultima_resposta_ws = time.monotonic()
         self._site_liberado = False
         self._site_encerrado = False
         self._robot_cooldown = 0.0
@@ -352,7 +355,7 @@ class Acompanhamento:
         Acompanhamento._por_recibo[self.recibo] = self
         threading.Thread(target=self._trabalhar, daemon=True).start()
         # O robô do site começa JUNTO com o clique: preenche o formulário em
-        # paralelo e só valida quando o lote travar ou ficar 30 s sem resposta.
+        # paralelo e só valida quando o lote falha ou o WS fica mudo.
         if (
             self.ambiente == "1"
             and portal_guia is not None
@@ -670,7 +673,7 @@ class Acompanhamento:
                     "aviso",
                     "Robô do site do GNRE iniciado junto com o lote: preenchendo "
                     "o formulário em paralelo. Ele só emite se o lote falhar ou "
-                    "ficar 30 s sem resposta.",
+                    "o WS ficar 90 s sem responder.",
                 )
             )
             resumo = self.resultado.resumo_lote or {}
@@ -718,11 +721,11 @@ class Acompanhamento:
             self._site_encerrado = True
             return False
         travado = self._codigo_lote in {"402", "403", "404"}
-        pendente_vencido = (
-            self._codigo_lote in {"100", "400", "401"}
-            and time.monotonic() - self.inicio >= 30
-        )
-        if not (travado or pendente_vencido):
+        # Lote processando (100/400/401) NÃO libera o robô: enquanto o WS
+        # responde, ele é o caminho principal. O robô só assume quando o WS
+        # fica mudo (sem nenhuma resposta) por 90 s.
+        sem_resposta = time.monotonic() - self._ultima_resposta_ws >= 90
+        if not (travado or sem_resposta):
             return None
         # Última conferência antes de emitir: o lote pode ter soltado a guia.
         ultima = None
@@ -749,7 +752,7 @@ class Acompanhamento:
             self._site_encerrado = True
             return False
         self._site_liberado = True
-        motivo = "falhou" if travado else "está 30 s sem resposta"
+        motivo = "falhou" if travado else "está sem resposta do WS há 90 s"
         self.fila.put(
             (
                 "aviso",
@@ -942,7 +945,15 @@ class Acompanhamento:
                 self.fila.put(
                     ("aviso", f"O portal não respondeu ({erro}); tentando de novo.")
                 )
+                # WS mudo por 90 s (sem nenhuma resposta válida): agora sim o
+                # site assume. Enquanto houver resposta, o WS segue na frente.
+                if (
+                    time.monotonic() - self._ultima_resposta_ws >= 90
+                    and self._fallback_site("sem resposta")
+                ):
+                    return
                 continue
+            self._ultima_resposta_ws = time.monotonic()
             situacao = recuperacao.situacao or {}
             codigo = str(situacao.get("codigo") or "")
             if codigo == "603" and self._cliente_alt is None:
@@ -1036,22 +1047,10 @@ class Acompanhamento:
                 )
                 intervalo = 60
                 continue
-            # WS sem resposta: cai no robô do site em 30 s para qualquer UF.
-            # O robô preenche oculto e só abre a janela no reCAPTCHA.
-            limite_site = 30
-            if (
-                codigo in {"100", "400", "401"}
-                and time.monotonic() - self.inicio >= limite_site
-                and self._fallback_site(codigo)
-            ):
-                return
-            if codigo in {"100", "400", "401"}:
-                # Enquanto o lote está pendente, a próxima consulta é no alvo
-                # dos 30 s; o ciclo de 60 s empurraria o robô para ~62 s.
-                restante = limite_site - (time.monotonic() - self.inicio)
-                intervalo = max(1, int(restante) + 1) if restante > 0 else 60
-            else:
-                intervalo = 60
+            # WS respondendo: o lote pode levar minutos (100/400/401) sem que
+            # o robô entre. Consulta frequente só para pegar a guia assim que
+            # sair; o robô fica reservado ao WS mudo (tratado acima).
+            intervalo = 5 if codigo in {"100", "400", "401"} else 60
             if codigo == "603":
                 # 603 é do certificado, não do lote: emitir pelo site aqui
                 # poderia duplicar a guia de um lote que ainda está vivo.
@@ -5613,6 +5612,35 @@ class AppGNRE:
             or "guia emitida por outro certificado" in texto
         )
 
+    def _certificado_do_emitente(self, dados: DadosCTe | None, padrao):
+        """Produção: prefere o certificado cujo CNPJ é o emitente do CT-e.
+
+        A GNRE sai no nome do emitente do CT-e; começar pelo certificado
+        errado só gasta um envio que o portal recusa. Se o CNPJ do emitente
+        não estiver entre os certificados guardados, mantém o padrão.
+        """
+        emitente = dados.emitente if dados is not None else None
+        cnpj_emitente = somente_digitos((emitente.cnpj if emitente else "") or "")
+        if not cnpj_emitente:
+            return padrao, ""
+        if padrao is not None and somente_digitos(padrao.cnpj or "") == cnpj_emitente:
+            return padrao, ""
+        try:
+            guardados = certificados_guardados(CONFIG_PATH)
+        except Exception:
+            return padrao, ""
+        for item in guardados:
+            if somente_digitos(str(item.get("cnpj") or "")) != cnpj_emitente:
+                continue
+            try:
+                escolhido = carregar_certificado(
+                    item["pfx_path"], senha_guardada(CONFIG_PATH, item["indice"])
+                )
+            except Exception:
+                continue
+            return escolhido, str(item.get("nome") or item.get("pfx_path") or "")
+        return padrao, ""
+
     def _emitir_guia_rotativo(
         self,
         caminho: str,
@@ -5709,6 +5737,55 @@ class AppGNRE:
                 setattr(bloqueado, "_site_tentado", True)
                 return bloqueado
 
+        # Pré-voo: confere a UF no portal e escolhe o certificado do CNPJ
+        # emitente antes de enviar qualquer lote.
+        if emitir and dados_hist is not None:
+            uf_pre_voo = (
+                uf or (dados_hist.uf_favorecida or "")
+            ).strip().upper()
+            if ambiente == "1" and uf_pre_voo:
+                estado = self._uf_diagnostico_valor(uf_pre_voo)
+                if estado is not None:
+                    comunicacao, requisicao = estado
+                    if comunicacao in {"I", "M"} or requisicao == "I":
+                        registrar(
+                            f"AVISO: a UF {uf_pre_voo} está indisponível no portal "
+                            f"(comunicação {comunicacao or '?'}, requisição "
+                            f"{requisicao or '?'}); nada foi enviado ao WS."
+                        )
+                        bloqueado = ResultadoEmissao(
+                            sucesso=False, ambiente=ambiente, dados=dados_hist
+                        )
+                        bloqueado.falha_origem = "portal"
+                        bloqueado.uf_indisponivel = True
+                        bloqueado.mensagens.append(
+                            f"A UF {uf_pre_voo} está indisponível no GNRE agora "
+                            f"(comunicação {comunicacao or '?'}, requisição "
+                            f"{requisicao or '?'}). Nenhum lote foi enviado e o "
+                            "robô não foi acionado; tente de novo quando a UF voltar."
+                        )
+                        setattr(bloqueado, "_site_tentado", True)
+                        return bloqueado
+                    registrar(
+                        f"Pré-voo: UF {uf_pre_voo} ok no portal (comunicação "
+                        f"{comunicacao or '?'}, requisição {requisicao or '?'})."
+                    )
+            if certificado is None:
+                try:
+                    certificado = carregar_certificado(
+                        self.config.caminho_pfx, self.config.senha
+                    )
+                except Exception:
+                    certificado = None
+            certificado, trocado = self._certificado_do_emitente(
+                dados_hist, certificado
+            )
+            if trocado:
+                registrar(
+                    f"Usando o certificado {trocado}: é o CNPJ emitente do CT-e "
+                    f"({dados_hist.emitente.cnpj if dados_hist.emitente else ''})."
+                )
+
         def tentar(cert=None, cli=None) -> ResultadoEmissao:
             return emitir_guia(
                 caminho,
@@ -5748,6 +5825,16 @@ class AppGNRE:
         tentados = {
             item["indice"] for item in guardados if item["ativo"]
         }
+        if certificado is not None:
+            # O certificado escolhido no pré-voo pode não ser o marcado como
+            # ativo; ele já foi usado e não deve ser repetido na rotação.
+            cnpj_tentado = somente_digitos(certificado.cnpj or "")
+            tentados |= {
+                item["indice"]
+                for item in guardados
+                if cnpj_tentado
+                and somente_digitos(str(item.get("cnpj") or "")) == cnpj_tentado
+            }
         for item in guardados:
             if item["indice"] in tentados:
                 continue
@@ -5990,6 +6077,15 @@ class AppGNRE:
                 return
             for aviso in certificado.avisos:
                 self.fila.put(("log", f"AVISO: {aviso}"))
+            primeiro = next(iter(lidos.values()), None)
+            certificado, trocado = self._certificado_do_emitente(primeiro, certificado)
+            if trocado:
+                self.fila.put(
+                    (
+                        "log",
+                        f"Usando o certificado {trocado}: é o CNPJ emitente do CT-e.",
+                    )
+                )
             # Um único cliente para o lote inteiro: o certificado é carregado
             # uma vez e o TLS fica aquecido entre um CT-e e outro.
             with ClienteGNRE(

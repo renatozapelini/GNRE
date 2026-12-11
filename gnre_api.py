@@ -1369,12 +1369,15 @@ class ClienteGNRE:
         )
         # O laço de consulta já repete em caso de falha; aqui basta uma tentativa
         # para não somar dois timeouts longos seguidos. Consulta é leitura pura,
-        # então vale falhar rápido para o laço tentar de novo.
+        # então vale falhar rápido para o laço tentar de novo. Buscar o PDF pode
+        # ser mais lento no portal; a consulta de situação responde em <1 s.
         xml = self._post(
             "GnreResultadoLote",
             "consultar",
             payload,
-            timeout=timeout if timeout is not None else min(self.timeout, 60),
+            timeout=timeout
+            if timeout is not None
+            else min(self.timeout, 45 if incluir_pdf else 30),
         )
         try:
             return analisar_resultado(xml)
@@ -2286,7 +2289,18 @@ def emitir_guia(
                             tentativas=1,
                         )
                     except ErroGNRE as erro:
-                        if "habilitada" in str(erro).lower():
+                        texto_erro = str(erro)
+                        baixo = texto_erro.lower()
+                        if "cnpj" in baixo and "habilitad" in baixo:
+                            # 102 já na consulta de regras: o CNPJ deste
+                            # certificado não pode emitir nesta UF. Marcar como
+                            # 102 para o app trocar de certificado antes de
+                            # enviar qualquer lote.
+                            raise ErroGNRE(
+                                f"{texto_erro} (102: CNPJ do certificado não "
+                                f"habilitado no WebService para {favorecida}.)"
+                            ) from erro
+                        if "habilitada" in baixo:
                             # Resposta definitiva do portal: a UF não usa GNRE aqui.
                             raise
                         live = (

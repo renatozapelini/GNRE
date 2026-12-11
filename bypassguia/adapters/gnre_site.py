@@ -586,8 +586,9 @@ class AdapterPortalGNRE(BaseAdapter):
 
         O robô começa junto com o clique e preenche o formulário em paralelo;
         a validação (que emite a guia) só acontece quando o lote trava
-        (402/403/404) ou fica 30 s sem resposta. Se o lote concluir antes, o
-        robô fecha o navegador sem emitir — nunca há guia em duplicidade.
+        (402/403/404) ou o WS fica 90 s sem responder. Se o lote concluir
+        antes, o robô fecha o navegador sem emitir — nunca há guia em
+        duplicidade.
         """
         liberar = self.config.get("liberar_emissao")
         if not callable(liberar):
