@@ -2203,6 +2203,7 @@ def emitir_guia(
     cert: Certificado | None = None,
     cliente: ClienteGNRE | None = None,
     aguardar_segundos: float | None = None,
+    entregar_ao_painel: bool = False,
 ) -> ResultadoEmissao:
     if config is None:
         config = carregar_config()
@@ -2724,6 +2725,23 @@ def emitir_guia(
                     f"Lote recebido com código {recepcao['situacao']['codigo']} "
                     f"({recepcao['situacao']['descricao']}); o processamento segue normalmente."
                 )
+
+            if entregar_ao_painel and recepcao["situacao"]["codigo"] == "100":
+                # O recibo já existe: o painel de acompanhamento assume a
+                # consulta agora e o botão Emitir libera no mesmo instante,
+                # para o próximo CT-e sair sem esperar os 30 s de consulta.
+                resultado.sucesso = False
+                resultado.falha_origem = "portal"
+                resultado.mensagens.append(
+                    f"PORTAL GNRE: lote recebido (recibo {resultado.numero_recibo}). "
+                    "O processamento segue no painel Guias em acompanhamento, que "
+                    "entrega o PDF sozinho; você já pode emitir outra guia agora."
+                )
+                registrar(
+                    f"Recibo {resultado.numero_recibo} entregue ao painel Guias em "
+                    "acompanhamento; liberando para a próxima guia."
+                )
+                return resultado
 
             consulta = {
                 "situacao": {"codigo": "", "descricao": "aguardando processamento"},

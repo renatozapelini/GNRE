@@ -21,9 +21,21 @@ _SWP_NOSIZE = 0x0001
 _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
 _SWP_SHOWWINDOW = 0x0040
+_SW_SHOWNORMAL = 1
 
 OFFSCREEN = -32000
 CLASSES = ("MozillaWindowClass", "Chrome_WidgetWin_1")
+
+
+class _WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", wintypes.POINT),
+        ("ptMaxPosition", wintypes.POINT),
+        ("rcNormalPosition", wintypes.RECT),
+    ]
 
 
 class _PROCESSENTRY32W(ctypes.Structure):
@@ -127,10 +139,39 @@ def encontrar(espera: float = 8.0) -> int | None:
         time.sleep(0.15)
 
 
-def _mover(hwnd: int, x: int, y: int) -> None:
+def _posicionar(
+    hwnd: int, x: int, y: int, largura: int = 0, altura: int = 0
+) -> None:
+    """Coloca a janela em (x, y) desmaximizando na mesma chamada.
+
+    ``SetWindowPos`` é ignorado pelo Windows quando a janela está maximizada
+    (o Firefox abre assim), e era por isso que ela continuava na tela. O
+    ``SetWindowPlacement`` desfaz o maximizado e define a posição de uma vez,
+    sem ativar a janela.
+    """
+    pos = _WINDOWPLACEMENT()
+    pos.length = ctypes.sizeof(_WINDOWPLACEMENT)
+    if _user32.GetWindowPlacement(hwnd, ctypes.byref(pos)):
+        if not largura:
+            largura = pos.rcNormalPosition.right - pos.rcNormalPosition.left
+        if not altura:
+            altura = pos.rcNormalPosition.bottom - pos.rcNormalPosition.top
+        largura = max(largura, 640)
+        altura = max(altura, 480)
+        pos.showCmd = _SW_SHOWNORMAL
+        pos.rcNormalPosition = wintypes.RECT(x, y, x + largura, y + altura)
+        if _user32.SetWindowPlacement(hwnd, ctypes.byref(pos)):
+            return
+    parametros = _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_SHOWWINDOW
+    if not largura:
+        parametros |= _SWP_NOSIZE
     _user32.SetWindowPos(
-        hwnd, 0, int(x), int(y), 0, 0, _SWP_NOSIZE | _SWP_NOZORDER | _SWP_SHOWWINDOW
+        hwnd, 0, int(x), int(y), int(largura), int(altura), parametros
     )
+
+
+def _mover(hwnd: int, x: int, y: int) -> None:
+    _posicionar(hwnd, x, y)
 
 
 def _retangulo(hwnd: int) -> tuple[int, int, int, int] | None:
@@ -141,12 +182,21 @@ def _retangulo(hwnd: int) -> tuple[int, int, int, int] | None:
 
 
 def mover_para_fora(espera: float = 8.0) -> bool:
-    """Joga a janela para fora da tela (visível, não minimizada)."""
-    hwnd = encontrar(espera)
-    if hwnd is None:
-        return False
-    _mover(hwnd, OFFSCREEN, OFFSCREEN)
-    return True
+    """Joga todas as janelas do navegador para fora da tela.
+
+    O Firefox pode abrir mais de uma janela de nível superior (diálogos,
+    abas destacadas); mover só a primeira deixava as demais aparecendo.
+    """
+    limite = time.monotonic() + espera
+    movidas = 0
+    while True:
+        janelas = _janelas()
+        for hwnd in janelas:
+            _mover(hwnd, OFFSCREEN, OFFSCREEN)
+        movidas += len(janelas)
+        if movidas or time.monotonic() >= limite:
+            return bool(movidas)
+        time.sleep(0.15)
 
 
 def centralizar(espera: float = 3.0, trazer_frente: bool = True) -> bool:
@@ -162,15 +212,7 @@ def centralizar(espera: float = 3.0, trazer_frente: bool = True) -> bool:
     altura = min(altura, max(480, altura_tela - 80))
     esquerda = max(0, (tela - largura) // 2)
     topo = max(0, (altura_tela - altura) // 2)
-    _user32.SetWindowPos(
-        hwnd,
-        0,
-        esquerda,
-        topo,
-        largura,
-        altura,
-        _SWP_NOZORDER | _SWP_SHOWWINDOW,
-    )
+    _posicionar(hwnd, esquerda, topo, largura, altura)
     if trazer_frente:
         _user32.SetForegroundWindow(hwnd)
     return True

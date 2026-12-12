@@ -82,6 +82,7 @@ def instalar(nome: str = "chromium", log=None) -> None:
             capture_output=True,
             text=True,
             env=os.environ.copy(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if processo.returncode == 0:
             break

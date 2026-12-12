@@ -56,6 +56,9 @@ def _restringir_acl(diretorio: Path) -> None:
             stderr=subprocess.DEVNULL,
             timeout=10,
             check=False,
+            # Sem console: o icacls rodava a cada cliente e piscava uma
+            # janelinha preta várias vezes por emissão.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         pass

@@ -14,7 +14,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-VERSAO = "3.6.19"
+VERSAO = "3.6.24"
 ATALHO = "Emissor de Guias"
 ATALHOS_ANTIGOS = ("Emissor GNRE",)
 PASTA_PROGRAMA = "GNRE"
@@ -377,6 +377,7 @@ def _garantir_navegador(programa: Path, registrar=print) -> None:
                     capture_output=True,
                     text=True,
                     env=ambiente,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except OSError as erro:
                 registrar(

@@ -53,6 +53,8 @@ def emitir(
     vencimento=None,
     pagamento=None,
     liberar=None,
+    tipo_doc_origem: str | None = None,
+    cancelar=None,
 ) -> ResultadoEmissao:
     """Emite a guia pelo portal e devolve o resultado no formato do app GNRE.
 
@@ -73,6 +75,8 @@ def emitir(
     config["tentar_visivel_em_captcha"] = True
     if liberar is not None:
         config["liberar_emissao"] = liberar
+    if callable(cancelar):
+        config["cancelar_emissao"] = cancelar
 
     def _log_portal(mensagem: str, nivel: str = "info") -> None:
         if log is None:
@@ -86,6 +90,7 @@ def emitir(
         nacional=nacional,
         vencimento=vencimento,
         pagamento=pagamento,
+        tipo_doc_origem=tipo_doc_origem,
     )
 
     resultado = ResultadoEmissao(

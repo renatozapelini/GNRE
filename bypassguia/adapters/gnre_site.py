@@ -31,6 +31,33 @@ from .base import BaseAdapter, CaptchaRequerido, FalhaPortal, LoteConcluido, Res
 URL_PADRAO = "https://www.gnre.pe.gov.br:444/gnre/v/guia/index"
 
 
+def url_pdf_do_site(bruto: str) -> str:
+    """URL do PDF a partir do que o portal põe no iframe/embed.
+
+    O modal "Portal GNRE" aponta para ``emitir/<arquivo>.pdf#navpanes=0...``:
+    o fragmento depois do ``#`` não faz parte do arquivo e derrubava o filtro
+    antigo (que só aceitava ``.pdf`` no fim). Também aceita ``/emitir/`` e
+    ``/baixar/`` sem extensão visível.
+    """
+    if not bruto:
+        return ""
+    texto = str(bruto).strip()
+    if not texto:
+        return ""
+    if texto.lower().startswith(("data:", "blob:", "javascript:", "about:", "mailto:")):
+        return ""
+    texto = texto.split("#")[0].strip()
+    baixo = texto.lower()
+    if (
+        baixo.endswith(".pdf")
+        or ".pdf?" in baixo
+        or "/emitir/" in baixo
+        or "/baixar/" in baixo
+    ):
+        return texto
+    return ""
+
+
 class AdapterPortalGNRE(BaseAdapter):
     nome = "Portal GNRE (site nacional)"
     _CAMPOS_SEM_MASCARA = (
@@ -40,9 +67,16 @@ class AdapterPortalGNRE(BaseAdapter):
         "#campoAdicional01",
     )
 
+    # Tipos de documento de origem que pedem a chave do CT-e (44 dígitos).
+    # A regra do WS usa 23; o site nacional chama de 24 (CHAVE DO DFe).
+    _TIPOS_CHAVE = ("23", "24")
+
     def __init__(self, config: dict, log=None, uf: str = "RS"):
         super().__init__(config, log)
         self.uf = (uf or "RS").strip().upper()
+        # Tipo escolhido pelas regras da UF para o lote; o site só é um
+        # transporte alternativo, então a guia do site deve usar o mesmo tipo.
+        self.tipo_doc_origem_override: str = ""
 
     # ------------------------------------------------------------------ helpers
     def _opcao(self, chave: str, padrao=None):
@@ -178,6 +212,7 @@ class AdapterPortalGNRE(BaseAdapter):
     def _digitar(
         self, page, seletor: str, texto: str, atraso: int = 3
     ) -> None:
+        self._conferir_cancelamento()
         campo = page.locator(seletor).first
         try:
             campo.click(timeout=5000)
@@ -259,6 +294,7 @@ class AdapterPortalGNRE(BaseAdapter):
         )
 
     def _digitar_data(self, page, seletor: str, valor: date) -> None:
+        self._conferir_cancelamento()
         # Máscara dd/mm/aaaa: relê o campo e repete com pausas maiores se a
         # digitação rápida embaralhar dígitos (ex.: 07/12/0226 no MG).
         esperado = valor.strftime("%d/%m/%Y")
@@ -409,11 +445,13 @@ class AdapterPortalGNRE(BaseAdapter):
 
     # ------------------------------------------------------------------- passos
     def _preencher(self, page, guia: Guia) -> float:
+        self._conferir_cancelamento()
         inicio = time.monotonic()
         detalhar = bool(os.environ.get("GNRE_ROBO_TEMPOS"))
         marcas: list[tuple[str, float]] = [("inicio", inicio)]
 
         def marco(rotulo: str) -> None:
+            self._conferir_cancelamento()
             if detalhar:
                 marcas.append((rotulo, time.monotonic()))
 
@@ -506,12 +544,15 @@ class AdapterPortalGNRE(BaseAdapter):
         self.esperar(page, "#tipoDocOrigem", timeout=25000)
         self._ok(page)
         marco("receita")
-        page.select_option(
-            "#tipoDocOrigem", str(self._opcao("tipo_doc_origem", "07"))
-        )
-        documento = guia.numero_cte or (
-            guia.chave_cte.lstrip("0") if guia.chave_cte else ""
-        )
+        tipo_doc = self._escolher_tipo_documento(page)
+        page.select_option("#tipoDocOrigem", tipo_doc)
+        self.log(f"{self.uf}: documento de origem tipo {tipo_doc}.", "passo")
+        if tipo_doc in self._TIPOS_CHAVE:
+            documento = somente_digitos(guia.chave_cte)
+        else:
+            documento = guia.numero_cte or (
+                guia.chave_cte.lstrip("0") if guia.chave_cte else ""
+            )
         if not documento:
             raise FalhaPortal(
                 f"{self.uf}: CT-e sem número nem chave para o documento de origem."
@@ -558,6 +599,67 @@ class AdapterPortalGNRE(BaseAdapter):
             )
         return time.monotonic() - inicio
 
+    def _opcoes_tipo_documento(self, page) -> list[str]:
+        try:
+            valores = page.eval_on_selector(
+                "#tipoDocOrigem",
+                "el => Array.from(el.options).map(o => o.value)",
+            )
+        except Exception:
+            return []
+        return [str(v) for v in valores if v and str(v) != "0"]
+
+    def _escolher_tipo_documento(self, page) -> str:
+        """Tipo de documento da regra da UF, desde que o site o ofereça.
+
+        A lista do portal varia por UF/receita: RJ aceita só 10/21/24 na
+        receita 100030 e o RS oferece o 07. Escolher o 07 fixo derrubava o
+        robô no RJ (CT-e 4476). Se a regra do WS não estiver na lista, vale a
+        primeira opção compatível com CT-e, sempre com aviso no log.
+        """
+        try:
+            page.wait_for_function(
+                "() => { const s = document.querySelector('#tipoDocOrigem');"
+                " return !!s && Array.from(s.options).some("
+                "o => o.value && o.value !== '0'); }",
+                timeout=15000,
+            )
+        except PlaywrightTimeout:
+            page.wait_for_timeout(500)
+        disponiveis = self._opcoes_tipo_documento(page)
+        preferido = str(
+            self.tipo_doc_origem_override
+            or self._opcao("tipo_doc_origem", "")
+            or ""
+        ).strip()
+        candidatos: list[str] = []
+        if preferido:
+            candidatos.append(preferido)
+            if preferido in self._TIPOS_CHAVE:
+                candidatos.extend(t for t in self._TIPOS_CHAVE if t != preferido)
+        candidatos.extend(["07", "21", "24", "23"])
+        for tipo in candidatos:
+            if tipo not in disponiveis:
+                continue
+            if (
+                preferido
+                and tipo != preferido
+                and not (
+                    preferido in self._TIPOS_CHAVE and tipo in self._TIPOS_CHAVE
+                )
+            ):
+                self.log(
+                    f"{self.uf}: o site não oferece o documento tipo {preferido}; "
+                    f"usando o tipo {tipo} (opções: {', '.join(disponiveis)}).",
+                    "aviso",
+                )
+            return tipo
+        raise FalhaPortal(
+            f"{self.uf}: o site não oferece tipo de documento de origem "
+            f"compatível com o CT-e (opções: {', '.join(disponiveis) or 'nenhuma'}); "
+            "nada foi preenchido nem validado."
+        )
+
     def _aguardar(self, page, segundos: float) -> str:
         """Espera a validação; devolve ok, captcha, erro:<texto> ou tempo."""
         limite = time.monotonic() + segundos
@@ -581,14 +683,36 @@ class AdapterPortalGNRE(BaseAdapter):
         page.wait_for_timeout(500)
         self.diagnostico(page, "validacao_campos")
 
+    def _cancelar_pedido(self) -> bool:
+        """Leitura crua do sinal de parada: a guia do lote já foi entregue."""
+        cancelar = self.config.get("cancelar_emissao")
+        try:
+            return bool(cancelar()) if callable(cancelar) else False
+        except Exception:
+            return False
+
+    def _conferir_cancelamento(self) -> None:
+        """Interrompe o preenchimento assim que a guia do lote é entregue.
+
+        Depois de ``submeteu`` o site pode já estar emitindo: abandonar aí
+        deixaria uma guia emitida sem PDF (duplicidade), então não cancela.
+        """
+        if getattr(self, "submeteu", False):
+            return
+        if self._cancelar_pedido():
+            raise LoteConcluido(
+                f"{self.uf}: guia do lote já entregue; preenchimento do site "
+                "interrompido, nada foi enviado."
+            )
+
     def _aguardar_portao(self, page) -> bool:
         """Espera o lote do WS antes de validar no site.
 
         O robô começa junto com o clique e preenche o formulário em paralelo;
         a validação (que emite a guia) só acontece quando o lote trava
-        (402/403/404) ou o WS fica 90 s sem responder. Se o lote concluir
-        antes, o robô fecha o navegador sem emitir — nunca há guia em
-        duplicidade.
+        (402/403/404) ou não concluiu 45 s depois do clique. Se o lote
+        concluir antes, o robô fecha o navegador sem emitir — nunca há guia
+        em duplicidade.
         """
         liberar = self.config.get("liberar_emissao")
         if not callable(liberar):
@@ -605,8 +729,15 @@ class AdapterPortalGNRE(BaseAdapter):
                 return True
             if decisao is False:
                 return False
+            self._conferir_cancelamento()
+            if "/guia/resultado" in (getattr(page, "url", "") or ""):
+                # O usuário clicou Emitir na janela do robô: a guia do site já
+                # saiu; o chamador só baixa o PDF, sem validar de novo.
+                return True
             page.wait_for_timeout(500)
-        return False
+        if self._cancelar_pedido():
+            return False
+        return "/guia/resultado" in (getattr(page, "url", "") or "")
 
     def _clicar_validar(self, page) -> None:
         """Clica Validar mesmo com cortina/overlay sobre o botão.
@@ -713,6 +844,15 @@ class AdapterPortalGNRE(BaseAdapter):
                     controle["clicou"] = False
             return False
 
+        def abortar() -> bool:
+            # Só dispensa o desafio se ele ainda está na tela (nada foi
+            # emitido) e o robô não fez o clique pós-token.
+            return (
+                not controle["clicou"]
+                and self.tem_captcha(page)
+                and self._cancelar_pedido()
+            )
+
         resolvido = self.aguardar_captcha(
             page,
             concluido=concluido,
@@ -721,8 +861,14 @@ class AdapterPortalGNRE(BaseAdapter):
                 "resolva o reCAPTCHA no navegador ('não sou um robô') "
                 "para validar a guia"
             ),
+            abortar=abortar,
         )
         if not resolvido:
+            if abortar():
+                raise LoteConcluido(
+                    f"{self.uf}: guia do lote já entregue; captcha dispensado, "
+                    "nada foi enviado pelo site."
+                )
             self.falhar_captcha(
                 page, "validar", f"{self.uf}: o reCAPTCHA não foi resolvido a tempo."
             )
@@ -759,70 +905,88 @@ class AdapterPortalGNRE(BaseAdapter):
         except (PlaywrightTimeout, PlaywrightError):
             pass
         # No portal atual o botão abre um modal com o PDF num iframe
-        # (src "baixar/<arquivo>"); o endereço pode levar alguns segundos.
-        url_pdf = ""
+        # (src "emitir/<arquivo>.pdf#navpanes=0..."); o endereço pode levar
+        # alguns segundos, e o Firefox não consegue exibir o PDF ali
+        # ("Este PDF não pode ser exibido aqui / Abrir PDF"), então o robô
+        # pega a URL e busca o arquivo direto pela sessão do navegador.
+        candidatos: list[str] = []
         limite = time.monotonic() + 30
-        while time.monotonic() < limite and not url_pdf:
-            url_pdf = page.evaluate(
+        while time.monotonic() < limite and not candidatos:
+            brutos = page.evaluate(
                 """() => {
                     const urls = [];
+                    const juntar = (s) => { if (s) urls.push(String(s)); };
                     const varrer = (raiz) => {
-                        raiz.querySelectorAll('iframe, embed, object').forEach((e) => {
-                            const s = e.src || e.data || '';
-                            if (!s) return;
-                            if (s.includes('baixar') || /\\.pdf(\\?|$)/i.test(s))
-                                urls.push(s);
+                        raiz.querySelectorAll(
+                            'iframe, embed, object, a[href]'
+                        ).forEach((e) => {
+                            if (!e.getAttribute) return;
+                            juntar(e.src);
+                            juntar(e.getAttribute('src'));
+                            juntar(e.data);
+                            juntar(e.getAttribute('data'));
+                            juntar(e.href);
+                            juntar(e.getAttribute('href'));
                         });
                         raiz.querySelectorAll('*').forEach((e) => {
                             if (e.shadowRoot) varrer(e.shadowRoot);
                         });
                     };
                     varrer(document);
-                    return urls[0] || '';
+                    return urls;
                 }"""
-            )
-            if not url_pdf:
+            ) or []
+            for bruto in brutos:
+                url = url_pdf_do_site(bruto)
+                if url and url not in candidatos:
+                    candidatos.append(url)
+            if not candidatos:
                 page.wait_for_timeout(500)
-        if not url_pdf:
+        if not candidatos:
             href = page.evaluate(
                 """() => {
                     const b = document.querySelector('#baixar');
                     return b ? (b.href || b.getAttribute('onclick') || '') : '';
                 }"""
             )
-            achado = re.search(r"(baixar/[^\\s'\"()]+)", href or "")
+            achado = re.search(r"((?:baixar|emitir)/[^\\s'\"()]+)", href or "")
             if achado:
-                url_pdf = urljoin(page.url, achado.group(1))
-        if not url_pdf:
+                candidatos.append(urljoin(page.url, achado.group(1)))
+        if not candidatos:
             self.diagnostico(page, "download_pdf")
             raise FalhaPortal(
                 f"{self.uf}: a guia validou, mas o site não abriu o PDF."
             )
-        alvo = urljoin(page.url, url_pdf)
-        try:
-            resposta = page.request.get(alvo, timeout=60000)
-        except PlaywrightError as erro:
-            self.diagnostico(page, "download_pdf")
+        ultimo_status = 0
+        for url_pdf in candidatos[:6]:
+            alvo = urljoin(page.url, url_pdf)
+            try:
+                resposta = page.request.get(alvo, timeout=60000)
+                corpo = resposta.body() if resposta.ok else b""
+                if not corpo.startswith(b"%PDF"):
+                    # Alguns links do portal só respondem com o Referer da página.
+                    resposta = page.request.get(
+                        alvo, timeout=60000, headers={"Referer": page.url}
+                    )
+                    corpo = resposta.body() if resposta.ok else b""
+            except PlaywrightError:
+                continue
+            ultimo_status = resposta.status
+            if resposta.ok and corpo.startswith(b"%PDF"):
+                return corpo
+        self.diagnostico(page, "download_pdf")
+        if ultimo_status >= 500:
             raise FalhaPortal(
-                f"{self.uf}: o download do PDF do site falhou ({erro})."
-            ) from erro
-        if not resposta.ok:
-            self.diagnostico(page, "download_pdf")
-            if resposta.status >= 500:
-                raise FalhaPortal(
-                    "O site do GNRE está fora do ar no download do PDF "
-                    f"(HTTP {resposta.status}). Tente de novo em alguns minutos."
-                )
-            raise FalhaPortal(
-                f"{self.uf}: o download do PDF falhou (HTTP {resposta.status})."
+                "O site do GNRE está fora do ar no download do PDF "
+                f"(HTTP {ultimo_status}). Tente de novo em alguns minutos."
             )
-        corpo = resposta.body()
-        if not corpo.startswith(b"%PDF"):
-            self.diagnostico(page, "download_pdf")
+        if ultimo_status >= 400:
             raise FalhaPortal(
-                f"{self.uf}: o endereço do PDF no site não devolveu um PDF."
+                f"{self.uf}: o download do PDF falhou (HTTP {ultimo_status})."
             )
-        return corpo
+        raise FalhaPortal(
+            f"{self.uf}: o endereço do PDF no site não devolveu um PDF."
+        )
 
     @staticmethod
     def _numeros_pdf(pdf: bytes) -> tuple[str, str]:
@@ -843,12 +1007,24 @@ class AdapterPortalGNRE(BaseAdapter):
             f"{segundos_preenchimento:.1f}s.",
             "passo",
         )
-        if not self._aguardar_portao(page):
+        liberado = self._aguardar_portao(page)
+        if not liberado:
             raise LoteConcluido(
                 f"{self.uf}: o lote do WS concluiu (ou parou de ser necessário) "
                 "enquanto o robô do site era preparado; o navegador foi fechado "
                 "sem emitir, sem guia dupla."
             )
+        if "/guia/resultado" in (getattr(page, "url", "") or ""):
+            # O usuário clicou Emitir na janela do robô (ou o portal navegou
+            # sozinho): a guia do site já foi enviada. Nunca validar de novo;
+            # só baixar o PDF da página de resultado.
+            self.submeteu = True
+            self.log(
+                f"{self.uf}: o site já está na tela de resultado; pegando o "
+                "PDF da guia emitida, sem reenviar nada.",
+                "aviso",
+            )
+            return self._resultado_do_site(page, guia, segundos_preenchimento)
         try:
             self._validar(page)
         except FalhaPortal as erro:
@@ -865,6 +1041,11 @@ class AdapterPortalGNRE(BaseAdapter):
             self.mostrar_navegador(page)
             segundos_preenchimento = self._preencher(page, guia)
             self._validar(page)
+        return self._resultado_do_site(page, guia, segundos_preenchimento)
+
+    def _resultado_do_site(
+        self, page, guia: Guia, segundos_preenchimento: float
+    ) -> Resultado:
         self.log(f"{self.uf}: guia emitida e validada no site; baixando o PDF...", "passo")
         pdf = self._baixar(page)
         numero, linha = self._numeros_pdf(pdf)

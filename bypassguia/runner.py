@@ -63,6 +63,12 @@ def _limpar_estado_perfil(pasta: Path) -> None:
         "sessionstore-backups",
     ):
         shutil.rmtree(pasta / nome, ignore_errors=True)
+    # A aba restaurada da última execução reabria o resultado antigo (com o
+    # modal "Este PDF não pode ser exibido aqui") por cima do robô novo.
+    try:
+        (pasta / "sessionstore.jsonlz4").unlink()
+    except OSError:
+        pass
 
 Log = Callable[[str, str], None]
 
@@ -100,6 +106,7 @@ class Runner:
         nacional: bool = False,
         vencimento=None,
         pagamento=None,
+        tipo_doc_origem: str | None = None,
     ) -> Entrega:
         caminho = Path(caminho)
         try:
@@ -120,6 +127,8 @@ class Runner:
             adapter.vencimento_override = vencimento
         if pagamento is not None:
             adapter.pagamento_override = pagamento
+        if tipo_doc_origem and hasattr(adapter, "tipo_doc_origem_override"):
+            adapter.tipo_doc_origem_override = str(tipo_doc_origem)
 
         visivel = (
             self.config.get("modo_visivel", False)
@@ -167,7 +176,7 @@ class Runner:
         except LoteConcluido as erro:
             # Nada foi emitido no site; o lote do WS prevaleceu.
             entrega.mensagem = str(erro)
-            self.log(str(erro), "aviso")
+            self.log(str(erro), "passo" if self._cancelado() else "aviso")
             return entrega
         except (FalhaPortal, Exception) as erro:
             entrega.mensagem = str(erro)
@@ -175,6 +184,14 @@ class Runner:
             return entrega
 
         return self._entregar(entrega, resultado)
+
+    def _cancelado(self) -> bool:
+        """Guia do lote já entregue (ou painel parado): o robô não deve seguir."""
+        cancelar = self.config.get("cancelar_emissao")
+        try:
+            return bool(cancelar()) if callable(cancelar) else False
+        except Exception:
+            return False
 
     def _pode_repetir(self, adapter, erro: Exception) -> bool:
         """Só repete a tentativa que falhou antes do envio final da guia.
@@ -202,6 +219,10 @@ class Runner:
         except FalhaPortal as erro:
             if not self._pode_repetir(adapter, erro):
                 raise
+            if self._cancelado():
+                raise LoteConcluido(
+                    "Guia do lote já entregue; o robô do site não será repetido."
+                )
             self.log(
                 f"O robô do portal falhou ({erro}). Fechando o navegador e "
                 "tentando de novo com mais calma...",
@@ -224,7 +245,16 @@ class Runner:
         ).strip().lower()
         return _CANAIS_FIREFOX.get(canal, "")
 
-    def _abrir_firefox(self, playwright, mostrar: bool, canal: str):
+    def _abrir_firefox(
+        self, playwright, mostrar: bool, canal: str, fora_da_tela: bool = False
+    ):
+        if fora_da_tela:
+            # A janela nasce já fora da tela: sem o flash preto no meio da
+            # área de trabalho antes do mover_para_fora.
+            posicao = {"browser.window.x": -32000, "browser.window.y": -32000}
+        else:
+            # Explícito para não herdar uma posição fora da tela no captcha.
+            posicao = {"browser.window.x": 40, "browser.window.y": 40}
         opcoes = dict(
             headless=not mostrar,
             viewport={"width": 1366, "height": 900},
@@ -236,6 +266,11 @@ class Runner:
                 # portal deixou o formulário sem responder a cliques.
                 "browser.cache.disk.enable": False,
                 "browser.cache.memory.enable": False,
+                # Sempre uma página em branco: nada de restaurar o resultado
+                # da execução anterior (o modal de PDF antigo reabria junto).
+                "browser.startup.page": 0,
+                "browser.sessionstore.resume_from_crash": False,
+                **posicao,
             },
         )
         if canal and firefox_oficial():
@@ -283,6 +318,10 @@ class Runner:
         captcha_somente: bool = False,
         nacional: bool = True,
     ):
+        if self._cancelado():
+            raise LoteConcluido(
+                "Guia do lote já entregue; o robô do site não foi aberto."
+            )
         navegador = self._navegador(nacional)
         canal_ff = self._canal_firefox() if navegador == "firefox" else ""
         oficial = bool(canal_ff and firefox_oficial())
@@ -319,7 +358,9 @@ class Runner:
                     # O Firefox não aceita --window-position nem CDP: a janela
                     # é criada normal e movida para fora da tela pela API do
                     # Windows (bypassguia.janela), logo após abrir.
-                    contexto = self._abrir_firefox(playwright, mostrar, canal_ff)
+                    contexto = self._abrir_firefox(
+                        playwright, mostrar, canal_ff, fora_da_tela=fora_da_tela
+                    )
                     if fora_da_tela or captcha_somente:
                         from . import janela
 
@@ -356,6 +397,17 @@ class Runner:
                     "modo_visivel": mostrar,
                     "captcha_somente": captcha_somente,
                 }
+                if fora_da_tela or captcha_somente:
+                    from . import janela
+
+                    # Segunda passada: pega janelas que só ficaram visíveis
+                    # depois que o contexto terminou de subir.
+                    janela.mover_para_fora(espera=2.0)
+                if self._cancelado():
+                    raise LoteConcluido(
+                        "Guia do lote já entregue; robô do site fechado "
+                        "antes de emitir."
+                    )
                 return adapter.emitir(page, guia)
             finally:
                 try:

@@ -355,7 +355,7 @@ class Acompanhamento:
         Acompanhamento._por_recibo[self.recibo] = self
         threading.Thread(target=self._trabalhar, daemon=True).start()
         # O robô do site começa JUNTO com o clique: preenche o formulário em
-        # paralelo e só valida quando o lote falha ou o WS fica mudo.
+        # paralelo e só valida quando o lote falha ou não conclui em 45 s.
         if (
             self.ambiente == "1"
             and portal_guia is not None
@@ -505,6 +505,8 @@ class Acompanhamento:
                 dados,
                 vencimento=vencimento,
                 pagamento=resumo.get("data_pagamento"),
+                tipo_doc_origem=resumo.get("documento_tipo"),
+                cancelar=self._robot_cancelado,
             )
         except Exception as erro:
             self.fila.put(
@@ -673,7 +675,7 @@ class Acompanhamento:
                     "aviso",
                     "Robô do site do GNRE iniciado junto com o lote: preenchendo "
                     "o formulário em paralelo. Ele só emite se o lote falhar ou "
-                    "o WS ficar 90 s sem responder.",
+                    "não concluir em 45 s; aí assume a emissão pelo site.",
                 )
             )
             resumo = self.resultado.resumo_lote or {}
@@ -686,6 +688,8 @@ class Acompanhamento:
                 vencimento=vencimento,
                 pagamento=resumo.get("data_pagamento"),
                 liberar=self._liberar_robot,
+                tipo_doc_origem=resumo.get("documento_tipo"),
+                cancelar=self._robot_cancelado,
             )
             if site is not None and site.sucesso and site.pdf_path:
                 self._aceitar_site(site)
@@ -713,19 +717,24 @@ class Acompanhamento:
                 self._robot_cooldown = time.monotonic() + 180
             Acompanhamento._site_lock.release()
 
+    def _robot_cancelado(self) -> bool:
+        """True quando a guia do lote já saiu (ou o painel parou): robô encerra."""
+        if self._site_encerrado or not self.ativo or self.resultado.pdf_path:
+            self._site_encerrado = True
+            return True
+        return False
+
     def _liberar_robot(self):
         """Portão do robô paralelo: None espera, True emite, False descarta."""
         if self._site_liberado:
             return True
-        if self._site_encerrado or not self.ativo or self.resultado.pdf_path:
-            self._site_encerrado = True
+        if self._robot_cancelado():
             return False
         travado = self._codigo_lote in {"402", "403", "404"}
-        # Lote processando (100/400/401) NÃO libera o robô: enquanto o WS
-        # responde, ele é o caminho principal. O robô só assume quando o WS
-        # fica mudo (sem nenhuma resposta) por 90 s.
-        sem_resposta = time.monotonic() - self._ultima_resposta_ws >= 90
-        if not (travado or sem_resposta):
+        # Lote sem concluir 45 s depois do clique (mesmo respondendo 400):
+        # o site assume, para o usuário não ficar esperando o WS indefinidamente.
+        preso = time.monotonic() - self.inicio >= 45
+        if not (travado or preso):
             return None
         # Última conferência antes de emitir: o lote pode ter soltado a guia.
         ultima = None
@@ -752,7 +761,7 @@ class Acompanhamento:
             self._site_encerrado = True
             return False
         self._site_liberado = True
-        motivo = "falhou" if travado else "está sem resposta do WS há 90 s"
+        motivo = "falhou" if travado else "não concluiu em 45 s"
         self.fila.put(
             (
                 "aviso",
@@ -945,10 +954,9 @@ class Acompanhamento:
                 self.fila.put(
                     ("aviso", f"O portal não respondeu ({erro}); tentando de novo.")
                 )
-                # WS mudo por 90 s (sem nenhuma resposta válida): agora sim o
-                # site assume. Enquanto houver resposta, o WS segue na frente.
+                # WS mudo (sem nenhuma resposta válida por 45 s): o site assume.
                 if (
-                    time.monotonic() - self._ultima_resposta_ws >= 90
+                    time.monotonic() - self._ultima_resposta_ws >= 45
                     and self._fallback_site("sem resposta")
                 ):
                     return
@@ -1047,9 +1055,9 @@ class Acompanhamento:
                 )
                 intervalo = 60
                 continue
-            # WS respondendo: o lote pode levar minutos (100/400/401) sem que
-            # o robô entre. Consulta frequente só para pegar a guia assim que
-            # sair; o robô fica reservado ao WS mudo (tratado acima).
+            # WS respondendo: o lote pode levar minutos (100/400/401); o robô
+            # já emite pelo site se o lote não concluir em 45 s (acima).
+            # Consulta frequente só para pegar a guia assim que sair.
             intervalo = 5 if codigo in {"100", "400", "401"} else 60
             if codigo == "603":
                 # 603 é do certificado, não do lote: emitir pelo site aqui
@@ -4139,6 +4147,9 @@ class AppGNRE:
     def _montar_abas(self, pai: tk.Widget) -> None:
         barra = Quadro(pai, bg=FUNDO)
         barra.pack(fill="x", pady=(0, 6))
+        # Com só "Nova guia" não há o que escolher: a barra fica oculta e só
+        # aparece quando a aba de acompanhamento é aberta.
+        self._barra_abas = barra
         self._aba_nova = self._criar_aba(
             barra, "Nova guia", lambda: self._selecionar_aba("nova")
         )
@@ -4157,6 +4168,7 @@ class AppGNRE:
             fg=TEXTO_SUAVE,
             font=(self.fonte, 8),
         ).pack(side="right", pady=5)
+        barra.pack_forget()
 
     def _criar_aba(
         self, pai: tk.Widget, texto: str, comando, fechavel: bool = False
@@ -4231,11 +4243,15 @@ class AppGNRE:
         if not self._aba_monitor_aberta:
             self._aba_monitor_aberta = True
             self._aba_monitor.pack(side="left", padx=(0, 2))
+            self._barra_abas.pack(
+                fill="x", pady=(0, 6), before=self.pagina_nova
+            )
         self._selecionar_aba("monitor")
 
     def _fechar_aba_monitor(self) -> None:
         self._aba_monitor_aberta = False
         self._aba_monitor.pack_forget()
+        self._barra_abas.pack_forget()
         if self._aba_atual == "monitor":
             self._selecionar_aba("nova")
         self._atualizar_resumo_guias()
@@ -5776,6 +5792,7 @@ class AppGNRE:
                 ao_receber=ao_receber,
                 cert=cert,
                 cliente=cli,
+                entregar_ao_painel=bool(emitir),
             )
 
         resultado = None
@@ -7232,6 +7249,7 @@ class AppGNRE:
             dados,
             vencimento=resumo.get("data_vencimento"),
             pagamento=resumo.get("data_pagamento"),
+            tipo_doc_origem=resumo.get("documento_tipo"),
         )
         setattr(resultado, "_site_tentado", True)
         if site is not None and site.sucesso and site.pdf_path:
@@ -7245,6 +7263,8 @@ class AppGNRE:
         vencimento=None,
         pagamento=None,
         liberar=None,
+        tipo_doc_origem: str | None = None,
+        cancelar=None,
     ) -> ResultadoEmissao | None:
         """Fallback do WS travado: site nacional do GNRE, válido para toda UF."""
         if portal_guia is None:
@@ -7313,6 +7333,8 @@ class AppGNRE:
                 vencimento=vencimento,
                 pagamento=pagamento,
                 liberar=liberar,
+                tipo_doc_origem=tipo_doc_origem,
+                cancelar=cancelar,
             )
         finally:
             if chave_site:
@@ -7327,6 +7349,8 @@ class AppGNRE:
                 "(sem reenvio) para não duplicar a guia."
             )
             registrar(">>> Guia emitida pelo site; entregando o PDF.")
+        elif callable(cancelar) and cancelar():
+            registrar(">>> Guia do lote já entregue; robô do site encerrado sem emitir.")
         else:
             detalhe = " | ".join(resultado.mensagens) or "sem detalhe"
             registrar(f"AVISO: o site do GNRE não concluiu ({detalhe}).")

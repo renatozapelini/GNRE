@@ -262,6 +262,7 @@ def instalar(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as erro:
         raise ErroAtualizacao(f"Não foi possível iniciar o instalador: {erro}") from erro
