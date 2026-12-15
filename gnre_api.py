@@ -1047,6 +1047,7 @@ def montar_lote(
     resumo = {
         "uf_favorecida": favorecida,
         "receita": regras.receita,
+        "detalhamento": regras.detalhamento,
         "documento_tipo": regras.documento_tipo,
         "documento_origem": documento,
         "valor": _valor(dados.valor_icms),

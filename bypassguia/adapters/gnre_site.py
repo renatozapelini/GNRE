@@ -77,6 +77,9 @@ class AdapterPortalGNRE(BaseAdapter):
         # Tipo escolhido pelas regras da UF para o lote; o site só é um
         # transporte alternativo, então a guia do site deve usar o mesmo tipo.
         self.tipo_doc_origem_override: str = ""
+        # Detalhamento da Receita da regra da UF (ex.: RJ 000086); o site
+        # nacional exige o mesmo código do lote do WS em "Complementos".
+        self.detalhamento_override: str = ""
 
     # ------------------------------------------------------------------ helpers
     def _opcao(self, chave: str, padrao=None):
@@ -580,6 +583,7 @@ class AdapterPortalGNRE(BaseAdapter):
             self._digitar_se_existe(
                 page, "#campoAdicional01", f"CT-e {guia.chave_cte}"
             )
+        self._preencher_complementos(page, guia)
         pagamento = (
             self._data_override(getattr(self, "pagamento_override", None))
             or date.today()
@@ -598,6 +602,88 @@ class AdapterPortalGNRE(BaseAdapter):
                 "passo",
             )
         return time.monotonic() - inicio
+
+    def _preencher_complementos(self, page, guia) -> None:
+        """Complementos e Referências da Receita (RJ exige; 2026-12-14).
+
+        O portal recusa a guia com "informações obrigatórias e inválidas:
+        Detalhamento da Receita, Mês/Ano de referência" quando os selects
+        aparecem vazios. Usa o mesmo detalhamento do lote do WS e a
+        referência do CT-e (mês/ano de emissão), como no XML do lote.
+        """
+        detalhamento = str(
+            getattr(self, "detalhamento_override", "")
+            or self._opcao("detalhamento", "")
+        ).strip()
+        if detalhamento:
+            try:
+                if page.locator("#detalheReceita").count() and page.locator(
+                    "#detalheReceita"
+                ).first.is_visible():
+                    opcoes = [
+                        str(v)
+                        for v in page.eval_on_selector(
+                            "#detalheReceita",
+                            "el => Array.from(el.options).map(o => o.value)",
+                        )
+                    ]
+                    atual = str(
+                        page.eval_on_selector("#detalheReceita", "el => el.value")
+                    )
+                    if detalhamento in opcoes:
+                        if atual != detalhamento:
+                            page.select_option("#detalheReceita", detalhamento)
+                            page.wait_for_timeout(150)
+                            self.log(
+                                f"{self.uf}: detalhamento da receita "
+                                f"{detalhamento}.",
+                                "passo",
+                            )
+                    elif atual in ("", "0"):
+                        self.log(
+                            f"{self.uf}: o site pede detalhamento da receita e "
+                            f"não oferece o código {detalhamento} da UF "
+                            f"(opções: {', '.join(o for o in opcoes if o != '0')}).",
+                            "aviso",
+                        )
+            except PlaywrightError:
+                pass
+        mes = int(getattr(guia, "referencia_mes", 0) or 0)
+        ano = int(getattr(guia, "referencia_ano", 0) or 0)
+        if not mes or not ano:
+            hoje = date.today()
+            mes = mes or hoje.month
+            ano = ano or hoje.year
+        for campo, valor in (
+            ("#mesReferencia", f"{mes:02d}"),
+            ("#anoReferencia", f"{ano:04d}"),
+        ):
+            try:
+                if not page.locator(campo).count() or not page.locator(
+                    campo
+                ).first.is_visible():
+                    continue
+                opcoes = [
+                    str(v)
+                    for v in page.eval_on_selector(
+                        campo, "el => Array.from(el.options).map(o => o.value)"
+                    )
+                ]
+                atual = str(page.eval_on_selector(campo, "el => el.value"))
+                if atual not in ("", "0"):
+                    continue
+                if valor not in opcoes:
+                    self.log(
+                        f"{self.uf}: o site não oferece {campo[1:]} {valor} "
+                        f"(opções: {', '.join(o for o in opcoes if o != '0')}).",
+                        "aviso",
+                    )
+                    continue
+                page.select_option(campo, valor)
+                page.wait_for_timeout(150)
+                self.log(f"{self.uf}: {campo[1:]} = {valor}.", "passo")
+            except PlaywrightError:
+                pass
 
     def _opcoes_tipo_documento(self, page) -> list[str]:
         try:

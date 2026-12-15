@@ -506,6 +506,7 @@ class Acompanhamento:
                 vencimento=vencimento,
                 pagamento=resumo.get("data_pagamento"),
                 tipo_doc_origem=resumo.get("documento_tipo"),
+                detalhamento=resumo.get("detalhamento"),
                 cancelar=self._robot_cancelado,
             )
         except Exception as erro:
@@ -689,6 +690,7 @@ class Acompanhamento:
                 pagamento=resumo.get("data_pagamento"),
                 liberar=self._liberar_robot,
                 tipo_doc_origem=resumo.get("documento_tipo"),
+                detalhamento=resumo.get("detalhamento"),
                 cancelar=self._robot_cancelado,
             )
             if site is not None and site.sucesso and site.pdf_path:
@@ -7250,6 +7252,7 @@ class AppGNRE:
             vencimento=resumo.get("data_vencimento"),
             pagamento=resumo.get("data_pagamento"),
             tipo_doc_origem=resumo.get("documento_tipo"),
+            detalhamento=resumo.get("detalhamento"),
         )
         setattr(resultado, "_site_tentado", True)
         if site is not None and site.sucesso and site.pdf_path:
@@ -7264,6 +7267,7 @@ class AppGNRE:
         pagamento=None,
         liberar=None,
         tipo_doc_origem: str | None = None,
+        detalhamento: str | None = None,
         cancelar=None,
     ) -> ResultadoEmissao | None:
         """Fallback do WS travado: site nacional do GNRE, válido para toda UF."""
@@ -7334,6 +7338,7 @@ class AppGNRE:
                 pagamento=pagamento,
                 liberar=liberar,
                 tipo_doc_origem=tipo_doc_origem,
+                detalhamento=detalhamento,
                 cancelar=cancelar,
             )
         finally:

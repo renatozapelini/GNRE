@@ -54,6 +54,7 @@ def emitir(
     pagamento=None,
     liberar=None,
     tipo_doc_origem: str | None = None,
+    detalhamento: str | None = None,
     cancelar=None,
 ) -> ResultadoEmissao:
     """Emite a guia pelo portal e devolve o resultado no formato do app GNRE.
@@ -91,6 +92,7 @@ def emitir(
         vencimento=vencimento,
         pagamento=pagamento,
         tipo_doc_origem=tipo_doc_origem,
+        detalhamento=detalhamento,
     )
 
     resultado = ResultadoEmissao(

@@ -107,6 +107,7 @@ class Runner:
         vencimento=None,
         pagamento=None,
         tipo_doc_origem: str | None = None,
+        detalhamento: str | None = None,
     ) -> Entrega:
         caminho = Path(caminho)
         try:
@@ -129,6 +130,8 @@ class Runner:
             adapter.pagamento_override = pagamento
         if tipo_doc_origem and hasattr(adapter, "tipo_doc_origem_override"):
             adapter.tipo_doc_origem_override = str(tipo_doc_origem)
+        if detalhamento and hasattr(adapter, "detalhamento_override"):
+            adapter.detalhamento_override = str(detalhamento)
 
         visivel = (
             self.config.get("modo_visivel", False)

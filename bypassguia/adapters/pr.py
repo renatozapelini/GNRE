@@ -80,6 +80,7 @@ class AdapterPR(BaseAdapter):
             avisos.append(aviso_data)
             self.log(aviso_data, "aviso")
 
+        self._preencher_etapa_1(page, guia)
         self._clicar_avancar(page)
         self._esperar_etapa_2_final(page)
 
@@ -292,7 +293,7 @@ class AdapterPR(BaseAdapter):
     def _esperar_etapa_2_final(self, page: Page) -> None:
         self._esperar_ou_captcha(
             page,
-            lambda: self._campo_visivel(page, "Valor Principal (R$)", "input"),
+            lambda: self._campo_visivel(page, "Nome ou Nome Empresarial do Contribuinte", "input"),
             45000,
             "etapa 2",
             "PR: a etapa 2 não abriu. ",
@@ -340,6 +341,24 @@ class AdapterPR(BaseAdapter):
         return escolhida[0], aviso
 
     # ------------------------------------------------------------- preenchimento
+    def _preencher_etapa_1(self, page: Page, guia: Guia) -> None:
+        vencimento = self._campo(page, "Vencimento Original").locator("input").first
+        limite = time.monotonic() + 15
+        while not vencimento.is_enabled() and time.monotonic() < limite:
+            page.wait_for_timeout(300)
+        if not vencimento.is_enabled():
+            raise FalhaPortal("PR: o campo 'Vencimento Original' não habilitou na etapa 1.")
+        vencimento.fill(guia.vencimento.strftime("%d/%m/%Y"))
+        vencimento.press("Tab")
+        page.wait_for_timeout(700)
+
+        campo_valor = self._campo(page, "Valor Principal (R$)").locator("input").first
+        campo_valor.click()
+        campo_valor.press("Control+A")
+        page.keyboard.type(f"{guia.valor:.2f}".replace(".", ""))
+        campo_valor.press("Tab")
+        page.wait_for_timeout(900)
+
     def _preencher_contribuinte(self, page: Page, guia: Guia) -> None:
         emitente = guia.emitente
         municipio = emitente.municipio_nome or guia.municipio_ini_nome
@@ -352,24 +371,12 @@ class AdapterPR(BaseAdapter):
         if self._cfg("email"):
             self._texto(page, "E-mail", self._cfg("email"))
 
-        vencimento = self._campo(page, "Vencimento Original").locator("input").first
-        vencimento.fill(guia.vencimento.strftime("%d/%m/%Y"))
-        vencimento.press("Tab")
-        page.wait_for_timeout(700)
-
     def _preencher_operacao(self, page: Page, guia: Guia, data_pagamento: date) -> None:
         self._texto(page, "Número da Nota Fiscal", guia.numero_cte or guia.chave_cte[-9:])
         municipio = self._municipio_operacao(guia)
         if not municipio:
             raise FalhaPortal("PR: não foi possível identificar o município do remetente.")
         self._multiselect(page, "Município", municipio)
-
-        campo_valor = self._campo(page, "Valor Principal (R$)").locator("input").first
-        campo_valor.click()
-        campo_valor.press("Control+A")
-        page.keyboard.type(f"{guia.valor:.2f}".replace(".", ""))
-        campo_valor.press("Tab")
-        page.wait_for_timeout(900)
 
         total = self._campo(page, "Total a Recolher (R$)").locator("input").first.input_value()
         self.log(f"PR: total a recolher {total}", "info")
@@ -381,8 +388,10 @@ class AdapterPR(BaseAdapter):
         tipo = "CPF" if destinatario.cpf else "CNPJ"
         self._multiselect(page, "Tipo de Identificação do Destinatário", tipo)
         page.wait_for_timeout(900)
+        # O rótulo do campo muda para CNPJ/CPF conforme o tipo escolhido.
         identificacao = self._campo_ativo(page, tipo).locator("input").first
-        identificacao.fill(destinatario.documento)
+        identificacao.click()
+        page.keyboard.type(destinatario.documento)
         identificacao.press("Tab")
         page.wait_for_timeout(700)
         self._texto(page, "Nome ou Nome Empresarial do Destinatário", destinatario.nome)
@@ -443,9 +452,17 @@ class AdapterPR(BaseAdapter):
         if normalizar(escolhido) != normalizar(esperado_municipio):
             faltas.append(f"Município: '{escolhido}' != '{esperado_municipio}'")
 
-        valor = self._campo(page, "Valor Principal (R$)").locator("input").first.input_value()
+        valor = self._campo(page, "Total a Recolher (R$)").locator("input").first.input_value()
         if guia.valor_br not in valor:
             faltas.append(f"valor: '{valor}' != '{guia.valor_br}'")
+        destinatario_doc = re.sub(r"\D", "", guia.destinatario.documento or "")
+        if destinatario_doc:
+            tipo = "CPF" if guia.destinatario.cpf else "CNPJ"
+            atual_doc = self._campo_ativo(page, tipo).locator("input").first.input_value()
+            if re.sub(r"\D", "", atual_doc) != destinatario_doc:
+                faltas.append(
+                    f"Identificação do Destinatário: '{atual_doc}' != '{destinatario_doc}'"
+                )
         if faltas:
             self.diagnostico(page, "divergencia")
             raise DivergenciaGuia("PR: campos divergem do XML: " + "; ".join(faltas))

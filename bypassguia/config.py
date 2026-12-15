@@ -71,6 +71,10 @@ PADRAO: dict[str, Any] = {
             "receita": "100030",
             "tipo_doc_origem": "07",
         },
+        "RJ": {
+            "ativo": True,
+            "detalhamento": "000086",
+        },
     },
 }
 
