@@ -8,6 +8,7 @@ from .base import (
     DivergenciaGuia,
     FalhaPortal,
     LoteConcluido,
+    RecusaPortal,
     Resultado,
 )
 from .es import AdapterES
@@ -45,6 +46,7 @@ __all__ = [
     "DivergenciaGuia",
     "FalhaPortal",
     "LoteConcluido",
+    "RecusaPortal",
     "Resultado",
     "adapter_para",
     "adapter_portal_gnre",

@@ -17,6 +17,7 @@ from .adapters import (
     DivergenciaGuia,
     FalhaPortal,
     LoteConcluido,
+    RecusaPortal,
     adapter_para,
     adapter_portal_gnre,
 )
@@ -69,6 +70,13 @@ def _limpar_estado_perfil(pasta: Path) -> None:
         (pasta / "sessionstore.jsonlz4").unlink()
     except OSError:
         pass
+
+MODO_DISCRETO_JS = """
+Object.defineProperty(Navigator.prototype, 'webdriver', {
+  get: () => undefined,
+  configurable: true,
+});
+"""
 
 Log = Callable[[str, str], None]
 
@@ -207,7 +215,7 @@ class Runner:
         if getattr(adapter, "submeteu", False):
             return False
         if not isinstance(erro, FalhaPortal) or isinstance(
-            erro, (DivergenciaGuia, CaptchaRequerido, LoteConcluido)
+            erro, (DivergenciaGuia, CaptchaRequerido, LoteConcluido, RecusaPortal)
         ):
             return False
         texto = str(erro).lower()
@@ -369,6 +377,9 @@ class Runner:
 
                         janela.mover_para_fora()
                 else:
+                    discreto = bool(self.config.get("modo_discreto", True))
+                    if discreto:
+                        argumentos.append("--disable-blink-features=AutomationControlled")
                     contexto = playwright.chromium.launch_persistent_context(
                         str(PERFIL_DIR),
                         channel="chromium",
@@ -377,7 +388,12 @@ class Runner:
                         locale="pt-BR",
                         accept_downloads=True,
                         args=argumentos,
+                        ignore_default_args=(
+                            ["--enable-automation"] if discreto else None
+                        ),
                     )
+                    if discreto:
+                        contexto.add_init_script(MODO_DISCRETO_JS)
             except Exception as erro:
                 if "Executable doesn't exist" in str(erro):
                     raise NavegadorAusente(

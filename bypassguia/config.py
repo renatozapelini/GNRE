@@ -21,6 +21,10 @@ PADRAO: dict[str, Any] = {
     # do GR-PR sem os timeouts de estabilidade do Firefox (decisão do
     # usuário em 2026-12-09). O site nacional continua no Firefox.
     "navegador_robo_estadual": "chromium",
+    # Mascara os sinais de automação do Chromium do robô (navigator.webdriver
+    # e --enable-automation): o reCAPTCHA v3 do GR-PR devolvia Score (0.0)
+    # mesmo com o preenchimento correto (17/12/2026).
+    "modo_discreto": True,
     "timeout_ms": 45000,
     "espera_portal_ms": 20000,
     "captcha_timeout_ms": 300000,

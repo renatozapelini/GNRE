@@ -14,6 +14,7 @@ from .base import (
     CaptchaRequerido,
     DivergenciaGuia,
     FalhaPortal,
+    RecusaPortal,
     Resultado,
     normalizar,
 )
@@ -232,14 +233,38 @@ class AdapterPR(BaseAdapter):
         return any(
             termo in plano
             for termo in (
-                "NAO FOI POSSIVEL CONTINUAR",
-                "SCORE (0",
                 "RECAPTCHA",
                 "CAPTCHA",
             )
         )
 
+    def _recusa_score(self, page: Page) -> bool:
+        """reCAPTCHA v3 reprovou o navegador: o portal mostra Score (0.0).
+
+        Não há desafio para o usuário resolver; esperar captcha só prende o
+        robô por 5 minutos com uma janela que não tem o que clicar.
+        """
+        try:
+            texto = normalizar(page.inner_text("body")[:4000])
+        except Exception:
+            return False
+        return bool(re.search(r"SCORE\s*\(\s*0", texto))
+
+    def _falhar_score(self, page: Page, etapa: str) -> None:
+        self.diagnostico(page, f"recusa_score_{etapa}")
+        url = (
+            self.config.get("ufs", {}).get("PR", {}).get("url")
+            or "https://emitirgrpr.sefa.pr.gov.br/arrecadacao/emitir/guiatela"
+        )
+        raise RecusaPortal(
+            "PR: o GR-PR recusou a emissão automática (reCAPTCHA Score 0.0, "
+            "bloqueio anti-robô do portal). Nada foi emitido pelo robô. Emita "
+            f"esta guia manualmente no site da GR-PR: {url}"
+        )
+
     def _tem_captcha_pr(self, page: Page) -> bool:
+        if self._recusa_score(page):
+            return False
         if self.tem_captcha(page):
             return True
         try:
@@ -261,6 +286,8 @@ class AdapterPR(BaseAdapter):
         while time.monotonic() < limite:
             if pronto():
                 return
+            if self._recusa_score(page):
+                self._falhar_score(page, etapa)
             if self._tem_captcha_pr(page):
                 if self.aguardar_captcha(page, pronto, etapa, msg_captcha):
                     return
@@ -302,6 +329,8 @@ class AdapterPR(BaseAdapter):
         )
 
     def _captcha_ou_falha(self, page: Page, etapa: str) -> None:
+        if self._recusa_score(page):
+            self._falhar_score(page, etapa)
         if self._tem_captcha_pr(page):
             self.diagnostico(page, f"captcha_{etapa}")
             raise CaptchaRequerido(
@@ -488,11 +517,15 @@ class AdapterPR(BaseAdapter):
             limite = time.monotonic() + 120.0
             tentativas_captcha = 0
             while time.monotonic() < limite:
+                if self._recusa_score(page):
+                    self._falhar_score(page, "emissao")
                 if respostas:
                     dados = respostas.pop(0)
                     if not (dados.get("temErro") or dados.get("erro")):
                         return dados
                     mensagem = self._mensagem_erro(dados, page)
+                    if re.search(r"SCORE\s*\(\s*0", normalizar(mensagem)):
+                        self._falhar_score(page, "emissao")
                     if not self._eh_texto_captcha(mensagem) and not self._tem_captcha_pr(page):
                         self.diagnostico(page, "emissao_erro")
                         raise FalhaPortal("PR: " + mensagem)

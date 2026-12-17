@@ -34,6 +34,13 @@ class LoteConcluido(FalhaPortal):
     """
 
 
+class RecusaPortal(FalhaPortal):
+    """O portal recusou a emissão automática (bloqueio anti-robô).
+
+    Repetir só piora a reputação do navegador; a guia deve ser emitida à mão.
+    """
+
+
 @dataclass
 class Resultado:
     pdf: bytes
