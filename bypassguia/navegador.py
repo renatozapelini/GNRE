@@ -49,13 +49,36 @@ def revisao(nome: str = "chromium") -> str | None:
 
 def firefox_oficial() -> str | None:
     """Caminho do Firefox instalado de verdade (usado como canal do Playwright)."""
-    for chave in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+    for chave in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
         base = os.environ.get(chave)
         if not base:
             continue
         exe = Path(base) / "Mozilla Firefox" / "firefox.exe"
         if exe.is_file():
             return str(exe)
+    # Instalações registradas no Windows (inclui pasta diferente do padrão).
+    try:
+        import winreg
+
+        for raiz in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                chave = winreg.OpenKey(
+                    raiz,
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe",
+                )
+            except OSError:
+                continue
+            try:
+                valor, _tipo = winreg.QueryValueEx(chave, None)
+            except OSError:
+                valor = ""
+            finally:
+                winreg.CloseKey(chave)
+            caminho = Path(str(valor).strip().strip('"'))
+            if caminho.is_file():
+                return str(caminho)
+    except Exception:
+        pass
     return None
 
 
@@ -69,6 +92,14 @@ def instalado(nome: str = "chromium") -> bool:
 
 def instalar(nome: str = "chromium", log=None) -> None:
     log = log or (lambda mensagem: None)
+    if nome == "firefox":
+        # O Firefox do Playwright é um Nightly de teste; o robô usa sempre o
+        # Firefox oficial instalado na máquina.
+        raise NavegadorAusente(
+            "O robô usa o Firefox oficial instalado na máquina, que não foi "
+            "encontrado. Instale o Firefox em https://www.mozilla.org/firefox/ "
+            "e tente de novo."
+        )
     node, cli = _driver()
     rotulo = _rotulo(nome)
     log(f"Baixando o navegador do portal ({rotulo}, cerca de 90 a 170 MB)...")

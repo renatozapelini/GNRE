@@ -4577,16 +4577,32 @@ class AppGNRE:
             pass
         nomes = list(dict.fromkeys(n for n in nomes if n in {"firefox", "chromium"}))
         rotulos = {
-            "firefox": "Firefox (site nacional)",
             "chromium": "Chromium (portais estaduais)",
         }
-        faltando = [n for n in nomes if not navegador.instalado(n)]
-        if not faltando:
+        # O robô do site nacional usa sempre o Firefox oficial instalado na
+        # máquina; o Nightly embutido do Playwright não é baixado nem usado.
+        firefox_ok = bool(navegador.firefox_oficial())
+        if "firefox" in nomes and not firefox_ok:
             messagebox.showinfo(
-                "Navegador do portal",
-                "Os navegadores usados pelo robô (Firefox e Chromium) "
-                "já estão instalados nesta máquina.",
+                "Firefox",
+                "O robô do site nacional usa o Firefox oficial instalado na "
+                "máquina, e o Firefox não foi encontrado.\n\nVou abrir a página "
+                "de download; instale o Firefox e tente de novo.",
             )
+            try:
+                webbrowser.open("https://www.mozilla.org/pt-BR/firefox/new/")
+            except Exception:
+                pass
+        faltando = [
+            n for n in nomes if n == "chromium" and not navegador.instalado(n)
+        ]
+        if not faltando:
+            if "firefox" in nomes and firefox_ok:
+                messagebox.showinfo(
+                    "Navegador do portal",
+                    "Os navegadores usados pelo robô (Firefox oficial e Chromium) "
+                    "já estão instalados nesta máquina.",
+                )
             return
         lista = "\n".join(f"- {rotulos[n]}" for n in faltando)
         if not messagebox.askyesno(

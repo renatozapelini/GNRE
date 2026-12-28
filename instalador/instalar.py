@@ -327,12 +327,41 @@ def _navegadores_do_robo() -> list[str]:
     return list(dict.fromkeys(n for n in escolhidos if n in {"firefox", "chromium"}))
 
 
-def _garantir_navegador(programa: Path, registrar=print) -> None:
-    """Baixa o navegador do robô se ainda não estiver na máquina.
+def _firefox_oficial() -> str | None:
+    """Firefox instalado de verdade; o build Nightly do Playwright não é usado."""
+    for chave in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(chave)
+        if base:
+            exe = Path(base) / "Mozilla Firefox" / "firefox.exe"
+            if exe.is_file():
+                return str(exe)
+    try:
+        import winreg
 
-    O robô abre o portal pelo Playwright; sem o navegador nada é emitido.
-    O instalador faz o download agora (uma única vez), em vez de deixar
-    para o usuário clicar em "Portal: instalar navegador".
+        sub = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\firefox.exe"
+        for raiz in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                chave = winreg.OpenKey(raiz, sub)
+            except OSError:
+                continue
+            try:
+                valor, _tipo = winreg.QueryValueEx(chave, None)
+            finally:
+                winreg.CloseKey(chave)
+            caminho = Path(str(valor).strip().strip('"'))
+            if caminho.is_file():
+                return str(caminho)
+    except Exception:
+        pass
+    return None
+
+
+def _garantir_navegador(programa: Path, registrar=print) -> None:
+    """Garante o navegador do robô na máquina.
+
+    O Chromium dos portais estaduais é baixado pelo Playwright. O Firefox do
+    site nacional é sempre o oficial instalado na máquina; o Nightly embutido
+    do Playwright não é mais baixado nem usado.
     """
     driver = programa / "_internal" / "playwright" / "driver"
     node = driver / "node.exe"
@@ -358,6 +387,16 @@ def _garantir_navegador(programa: Path, registrar=print) -> None:
     ambiente["PLAYWRIGHT_BROWSERS_PATH"] = str(destino)
     for nome in _navegadores_do_robo():
         rotulo = "Firefox" if nome == "firefox" else "Chromium"
+        if nome == "firefox":
+            if _firefox_oficial():
+                registrar("Navegador do robô (Firefox) já instalado na máquina.")
+            else:
+                registrar(
+                    "AVISO: o Firefox não está instalado nesta máquina. O robô "
+                    "do site nacional usa sempre o Firefox oficial; instale em "
+                    "https://www.mozilla.org/firefox/."
+                )
+            continue
         revisao = revisoes.get(nome)
         if revisao and (destino / f"{nome}-{revisao}").is_dir():
             registrar(f"Navegador do robô ({rotulo}) já instalado.")
