@@ -80,8 +80,15 @@ class AdapterPR(BaseAdapter):
         if aviso_data:
             avisos.append(aviso_data)
             self.log(aviso_data, "aviso")
+        # Sem a data do vencimento na lista do portal, o Vencimento Original
+        # acompanha a data de pagamento: senão o portal cobra juros por atraso.
+        vencimento_original = (
+            guia.vencimento
+            if data_escolhida == guia.vencimento
+            else data_escolhida
+        )
 
-        self._preencher_etapa_1(page, guia)
+        self._preencher_etapa_1(page, guia, vencimento_original)
         self._clicar_avancar(page)
         self._esperar_etapa_2_final(page)
 
@@ -90,7 +97,7 @@ class AdapterPR(BaseAdapter):
         self._preencher_operacao(page, guia, data_escolhida)
         self._preencher_destinatario(page, guia)
 
-        self._conferir_preenchimento(page, guia)
+        self._conferir_preenchimento(page, guia, vencimento_original)
 
         self.log("PR: emitindo a GR-PR", "passo")
         dados = self._emitir(page)
@@ -116,6 +123,7 @@ class AdapterPR(BaseAdapter):
                 "codigo_barras": identificador,
                 "arrecadacao": str(cfg["arrecadacao"]),
                 "data_pagamento": data_escolhida.strftime("%d/%m/%Y"),
+                "vencimento_original": vencimento_original.strftime("%d/%m/%Y"),
                 "municipio": guia.municipio_ini_nome,
                 "valor": guia.valor_br,
             },
@@ -361,8 +369,9 @@ class AdapterPR(BaseAdapter):
             futuras = [item for item in datas if item[0] >= alvo]
             escolhida = futuras[0] if futuras else max(datas, key=lambda item: item[0])
             aviso = (
-                f"PR: vencimento {alvo.strftime('%d/%m/%Y')} indisponível no portal; "
-                f"usei {escolhida[0].strftime('%d/%m/%Y')}."
+                f"PR: data de pagamento {alvo.strftime('%d/%m/%Y')} indisponível no "
+                f"portal; usei {escolhida[0].strftime('%d/%m/%Y')} como pagamento e "
+                "vencimento original."
             )
         escolhida[1].scroll_into_view_if_needed()
         escolhida[1].click(timeout=10000)
@@ -370,14 +379,17 @@ class AdapterPR(BaseAdapter):
         return escolhida[0], aviso
 
     # ------------------------------------------------------------- preenchimento
-    def _preencher_etapa_1(self, page: Page, guia: Guia) -> None:
+    def _preencher_etapa_1(
+        self, page: Page, guia: Guia, vencimento_original: date | None = None
+    ) -> None:
         vencimento = self._campo(page, "Vencimento Original").locator("input").first
         limite = time.monotonic() + 15
         while not vencimento.is_enabled() and time.monotonic() < limite:
             page.wait_for_timeout(300)
         if not vencimento.is_enabled():
             raise FalhaPortal("PR: o campo 'Vencimento Original' não habilitou na etapa 1.")
-        vencimento.fill(guia.vencimento.strftime("%d/%m/%Y"))
+        data_venc = vencimento_original or guia.vencimento
+        vencimento.fill(data_venc.strftime("%d/%m/%Y"))
         vencimento.press("Tab")
         page.wait_for_timeout(700)
 
@@ -458,8 +470,19 @@ class AdapterPR(BaseAdapter):
         return numero
 
     # ---------------------------------------------------------------- conferência
-    def _conferir_preenchimento(self, page: Page, guia: Guia) -> None:
+    def _conferir_preenchimento(
+        self, page: Page, guia: Guia, vencimento_original: date | None = None
+    ) -> None:
         faltas = []
+        if vencimento_original:
+            venc_esperado = vencimento_original.strftime("%d/%m/%Y")
+            venc_atual = (
+                self._campo(page, "Vencimento Original").locator("input").first.input_value()
+            )
+            if re.sub(r"\D", "", venc_atual) != re.sub(r"\D", "", venc_esperado):
+                faltas.append(
+                    f"Vencimento Original: '{venc_atual}' != '{venc_esperado}'"
+                )
         for rotulo, esperado in (
             ("Nome ou Nome Empresarial do Contribuinte", guia.emitente.nome),
             ("Município do Destinatário", guia.destinatario.municipio_nome),

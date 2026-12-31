@@ -33,7 +33,9 @@ def _sem_acento(texto: str) -> str:
     return "".join(c for c in limpo if not unicodedata.combining(c))
 
 
-def conferir_pdf(pdf: bytes, guia: Guia) -> tuple[list[str], list[str]]:
+def conferir_pdf(
+    pdf: bytes, guia: Guia, detalhes: dict | None = None
+) -> tuple[list[str], list[str]]:
     """Retorna (falhas, avisos). Falha = guia não deve ser usada para pagamento."""
     if not pdf.startswith(b"%PDF"):
         return ["o portal não devolveu um PDF válido"], []
@@ -65,7 +67,8 @@ def conferir_pdf(pdf: bytes, guia: Guia) -> tuple[list[str], list[str]]:
 
     if guia.vencimento:
         data_br = guia.vencimento.strftime("%d/%m/%Y")
-        if data_br not in plano:
+        alternativo = str((detalhes or {}).get("vencimento_original") or "")
+        if data_br not in plano and not (alternativo and alternativo in plano):
             avisos.append(f"vencimento {data_br} não aparece no PDF")
 
     nome = _sem_acento(guia.emitente.nome).upper()
